@@ -1,0 +1,27 @@
+{
+  "name": "chess-repertoire",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Desktop chess repertoire and review application.",
+  "main": "dist-electron/main.js",
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "build": "tsc -p tsconfig.electron.json && vite build",
+    "start": "npm run build && electron ."
+  },
+  "dependencies": {
+    "chess.js": "^1.4.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "ts-fsrs": "^5.4.2"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "electron": "^45.7.0",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.2"
+  }
+}
