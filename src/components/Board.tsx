@@ -85,6 +85,11 @@ type BoardProps = {
   onMove?: (move: Move) => boolean | void
   theme?: BoardTheme
   orientation?: BoardOrientation
+  topLabel?: string
+  topSub?: string
+  bottomLabel?: string
+  bottomSub?: string
+  onFlip?: () => void
 }
 
 export default function Board({
@@ -93,6 +98,11 @@ export default function Board({
   onMove,
   theme = 'classic',
   orientation = 'white',
+  topLabel,
+  topSub,
+  bottomLabel,
+  bottomSub,
+  onFlip,
 }: BoardProps) {
   const gameRef = useRef<Chess | null>(null)
   if (!gameRef.current) gameRef.current = fen ? new Chess(fen) : new Chess()
@@ -318,8 +328,43 @@ export default function Board({
     }
   }
 
+  const topSideIsBlack = orientation === 'white'
+  const resolvedTopLabel = topLabel ?? (topSideIsBlack ? 'Black' : 'White')
+  const resolvedBottomLabel = bottomLabel ?? status
+
   return (
     <div className="board-shell">
+      <div className="board-strip">
+        <div className="board-strip-left">
+          <span className="board-avatar" aria-hidden="true">
+            <span className={`board-avatar-dot${topSideIsBlack ? ' is-black' : ''}`} />
+          </span>
+          <span className="board-strip-title">{resolvedTopLabel}</span>
+          {topSub && <span className="board-strip-sub">{topSub}</span>}
+        </div>
+        <div className="board-strip-right">
+          {onFlip && (
+            <button
+              type="button"
+              className="board-flip-btn"
+              onClick={onFlip}
+              title="Flip board"
+              aria-label="Flip board"
+            >
+              <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path
+                  d="M5 3v9M5 3L3 5M5 3l2 2M11 13V4M11 13l-2-2M11 13l2-2"
+                  stroke="currentColor"
+                  strokeWidth="1.4"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            </button>
+          )}
+        </div>
+      </div>
+
       <div
         className="board"
         ref={boardRef}
@@ -401,12 +446,17 @@ export default function Board({
         </div>
       </div>
 
-      <div className="board-status">
-        <span className="status-left">
-          <span className={`turn-dot${turn === 'b' ? ' is-black' : ''}`} />
-          {status}
-        </span>
-        <span className="status-hint">Drag to move · Right-drag for arrows</span>
+      <div className="board-strip">
+        <div className="board-strip-left">
+          <span className="board-avatar" aria-hidden="true">
+            <span className={`board-avatar-dot${topSideIsBlack ? '' : ' is-black'}`} />
+          </span>
+          <span className="board-strip-title">{resolvedBottomLabel}</span>
+          {bottomSub && <span className="board-strip-sub">{bottomSub}</span>}
+        </div>
+        <div className="board-strip-right">
+          <span>{status} · Right-drag arrows</span>
+        </div>
       </div>
     </div>
   )

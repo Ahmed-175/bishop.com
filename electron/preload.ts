@@ -25,6 +25,7 @@ const desktopApi = {
   puzzles: {
     status: (): Promise<unknown> => ipcRenderer.invoke('puzzles:status'),
     next: (payload?: unknown): Promise<unknown> => ipcRenderer.invoke('puzzles:next', payload),
+    count: (payload?: unknown): Promise<unknown> => ipcRenderer.invoke('puzzles:count', payload),
     saveAttempt: (payload: unknown): Promise<unknown> => ipcRenderer.invoke('puzzles:saveAttempt', payload),
   },
 } as const

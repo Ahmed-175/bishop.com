@@ -43,6 +43,15 @@ export type ReviewVariationStats = {
   lastReview: string | null
 }
 
+export type MoveTimingEntry = {
+  moveId: string
+  moveNumber: number
+  turn: 'w' | 'b'
+  san: string
+  timeMs: number
+  mistakes: number
+}
+
 export type ReviewAttemptInput = {
   variationId: string
   studyId: string
@@ -55,6 +64,7 @@ export type ReviewAttemptInput = {
   completed: boolean
   failed: boolean
   rating: number
+  moveTimes?: MoveTimingEntry[]
 }
 
 export type PuzzleRecord = {
@@ -147,7 +157,8 @@ declare global {
       }
       puzzles: {
         status: () => Promise<unknown>
-        next: (payload?: { mode?: 'new' | 'due'; excludeIds?: string[] }) => Promise<unknown>
+        next: (payload?: { mode?: 'new' | 'due'; excludeIds?: string[]; tags?: string[]; ratingCenter?: number; ratingWindow?: number }) => Promise<unknown>
+        count: (payload?: { mode?: 'new' | 'due'; tags?: string[]; ratingCenter?: number; ratingWindow?: number }) => Promise<unknown>
         saveAttempt: (payload: { card: PuzzleCardState; attempt: PuzzleAttemptLog }) => Promise<unknown>
       }
     }

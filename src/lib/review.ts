@@ -45,6 +45,15 @@ export type VariationPerformanceStats = {
   lastReview: string | null
 }
 
+export type MoveTimingEntry = {
+  moveId: string
+  moveNumber: number
+  turn: 'w' | 'b'
+  san: string
+  timeMs: number
+  mistakes: number
+}
+
 export type AttemptResultInput = {
   variationId: string
   studyId: string
@@ -57,6 +66,7 @@ export type AttemptResultInput = {
   completed: boolean
   failed: boolean
   rating: number
+  moveTimes?: MoveTimingEntry[]
 }
 
 export type PersonalDifficulty = 'provisional' | 'easy' | 'moderate' | 'difficult'
@@ -93,7 +103,7 @@ export function applyAttemptToStats(
     ...stats,
     studyId: attempt.studyId || stats.studyId,
     attempts: stats.attempts + 1,
-    successes: stats.successes + (attempt.completed ? 1 : 0),
+    successes: stats.successes + (attempt.completed && !attempt.failed ? 1 : 0),
     failures: stats.failures + (attempt.failed ? 1 : 0),
     totalMoveTimeMs: stats.totalMoveTimeMs + Math.max(0, attempt.totalSolvingTimeMs),
     timedMoveCount: stats.timedMoveCount + Math.max(0, attempt.timedMoveCount),
@@ -253,27 +263,23 @@ export function pickVariationForSession(
   let candidates = pool.filter((variation) => !recent.has(variation.id))
   if (candidates.length === 0) candidates = pool
 
-  // Among due cards, prefer the most overdue (stable random tiebreaker via shuffle).
+  // Among due cards, prefer difficult and frequently forgotten variations, then most overdue.
   const scored = candidates.map((variation) => {
     const card = cardsByVariationId.get(variation.id)
     const dueMs = card ? Date.parse(card.due) : 0
     const overdue = Number.isNaN(dueMs) ? nowMs : nowMs - dueMs
-    return { variation, overdue: card ? overdue : Number.POSITIVE_INFINITY, rand: Math.random() }
+    const diffRank = difficultyPriority(difficultyByVariationId.get(variation.id)?.label ?? 'provisional')
+    const lapseBoost = Math.min(2, (card?.lapses ?? 0) * 0.35)
+    return {
+      variation,
+      priority: diffRank + lapseBoost,
+      overdue: card ? overdue : Number.POSITIVE_INFINITY,
+      rand: Math.random(),
+    }
   })
 
   scored.sort((a, b) => {
-    // New cards (Infinity overdue in "due" pool case won't happen; in new pool all Infinity) get random order.
-    if (a.overdue === b.overdue) return a.rand - b.rand
-    // More overdue first.
-    return b.overdue - a.overdue
-  })
-
-  // Prefer difficult/frequently forgotten variations (transparent: higher personal difficulty priority first),
-  // while keeping randomness inside the top tier.
-  scored.sort((a, b) => {
-    const da = difficultyPriority(difficultyByVariationId.get(a.variation.id)?.label ?? 'provisional')
-    const db = difficultyPriority(difficultyByVariationId.get(b.variation.id)?.label ?? 'provisional')
-    if (da !== db) return db - da
+    if (a.priority !== b.priority) return b.priority - a.priority
     if (a.overdue === b.overdue) return a.rand - b.rand
     return b.overdue - a.overdue
   })

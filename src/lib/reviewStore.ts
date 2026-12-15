@@ -1,7 +1,8 @@
-import type { AttemptResultInput, ReviewCardState, ReviewLogEntry, VariationPerformanceStats } from './review'
+import { applyAttemptToStats, emptyPerformanceStats, type AttemptResultInput, type ReviewCardState, type ReviewLogEntry, type VariationPerformanceStats } from './review'
 
 const CARDS_KEY = 'chess-repertoire:review-cards:v1'
 const LOGS_KEY = 'chess-repertoire:review-logs:v1'
+const STATS_KEY = 'chess-repertoire:review-stats:v1'
 
 function isCard(value: unknown): value is ReviewCardState {
   if (!value || typeof value !== 'object') return false
@@ -57,6 +58,13 @@ export async function saveReviewResult(card: ReviewCardState, log: ReviewLogEntr
   const logs = Array.isArray(logsRaw) ? logsRaw : []
   logs.push(log)
   localStorage.setItem(LOGS_KEY, JSON.stringify(logs))
+  if (attempt) {
+    const statsRaw = JSON.parse(localStorage.getItem(STATS_KEY) ?? '[]')
+    const existingStats = Array.isArray(statsRaw) ? (statsRaw.filter(isStats) as VariationPerformanceStats[]) : []
+    const prev = existingStats.find((s) => s.variationId === attempt.variationId) ?? emptyPerformanceStats(attempt.variationId, attempt.studyId)
+    const updated = applyAttemptToStats(prev, attempt)
+    localStorage.setItem(STATS_KEY, JSON.stringify([...existingStats.filter((s) => s.variationId !== attempt.variationId), updated]))
+  }
 }
 
 
@@ -75,5 +83,10 @@ export async function loadReviewStats(): Promise<VariationPerformanceStats[]> {
       return []
     }
   }
-  return []
+  try {
+    const raw = JSON.parse(localStorage.getItem(STATS_KEY) ?? '[]')
+    return Array.isArray(raw) ? (raw.filter(isStats) as VariationPerformanceStats[]) : []
+  } catch {
+    return []
+  }
 }

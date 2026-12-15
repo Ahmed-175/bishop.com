@@ -3,8 +3,8 @@ import { Chess } from 'chess.js'
 import type { Move, Square } from 'chess.js'
 import { createEmptyCard, fsrs, Rating, type Card, type Grade } from 'ts-fsrs'
 import Board, { type BoardTheme } from './Board'
-import { formatPuzzleThemes, matchesPuzzleMove, preparePuzzle, type PreparedPuzzle, type PuzzleMode, type PuzzleStatus } from '../lib/puzzles'
-import { loadNextPuzzle, loadPuzzleStatus, savePuzzleAttempt } from '../lib/puzzleStore'
+import { formatPuzzleThemes, humanizeTag, matchesPuzzleMove, preparePuzzle, puzzleAllTags, type PreparedPuzzle, type PuzzleMode, type PuzzleStatus } from '../lib/puzzles'
+import { loadNextPuzzle, loadPuzzleCount, loadPuzzleStatus, savePuzzleAttempt } from '../lib/puzzleStore'
 import type { PuzzleAttemptLog, PuzzleCardState } from '../lib/puzzles'
 
 const OPPONENT_DELAY_MS = 450
@@ -108,11 +108,56 @@ function logFromFsrs(
   }
 }
 
+type DifficultyChoice = 'easier' | 'level' | 'harder'
+
+type RunStats = {
+  target: number
+  attempted: number
+  solved: number
+  failed: number
+  totalMs: number
+  perTopic: Record<string, { attempted: number; solved: number; failed: number; ms: number }>
+}
+
+function ratingCenterFor(level: number, choice: DifficultyChoice): number {
+  return choice === 'easier' ? level - 200 : choice === 'harder' ? level + 200 : level
+}
+
+function formatCount(n: number): string {
+  if (n >= 10000) return `${Math.round(n / 1000)}k`
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`
+  return String(n)
+}
+
+const CATEGORY_KIND_ORDER = ['phase', 'motif', 'mate', 'endgame', 'length', 'opening'] as const
+const CATEGORY_KIND_LABELS: Record<string, string> = {
+  phase: 'Game phase',
+  motif: 'Tactical motifs',
+  mate: 'Checkmate patterns',
+  endgame: 'Endgame types',
+  length: 'Puzzle length',
+  opening: 'Openings',
+}
+const CATEGORY_KIND_CAPS: Record<string, number> = {
+  phase: 3,
+  motif: 16,
+  mate: 12,
+  endgame: 6,
+  length: 4,
+  opening: 14,
+}
+
 type Props = { theme: BoardTheme }
 
 export default function PuzzlesWorkspace({ theme }: Props) {
   const [mode, setMode] = useState<PuzzleMode>('new')
   const [status, setStatus] = useState<PuzzleStatus | null>(null)
+  const [selectedTags, setSelectedTags] = useState<string[]>([])
+  const [difficulty, setDifficulty] = useState<DifficultyChoice>('level')
+  const [sessionTarget, setSessionTarget] = useState<number>(10)
+  const [matchCount, setMatchCount] = useState<number | null>(null)
+  const [sessionRun, setSessionRun] = useState<RunStats | null>(null)
+  const [summary, setSummary] = useState<RunStats | null>(null)
   const [session, setSession] = useState<Session | null>(null)
   const [feedback, setFeedback] = useState<Feedback | null>(null)
   const [loading, setLoading] = useState(false)
@@ -122,6 +167,9 @@ export default function PuzzlesWorkspace({ theme }: Props) {
   const timerRef = useRef<number | null>(null)
   const sessionRef = useRef<Session | null>(null)
   const statusRef = useRef<PuzzleStatus | null>(null)
+  // In-memory FSRS card cache (keeps scheduling correct within a session).
+  const puzzleCardCacheRef = useRef<Map<string, PuzzleCardState>>(new Map())
+  const sessionRunRef = useRef<RunStats | null>(null)
   const scheduler = useMemo(() => fsrs(), [])
 
   useEffect(() => { sessionRef.current = session }, [session])
@@ -137,9 +185,57 @@ export default function PuzzlesWorkspace({ theme }: Props) {
     return next
   }
 
+  // Load status once on mount; poll only while the one-time import runs.
+  // (Previously this effect depended on the status it set, re-invoking the
+  // status IPC in a loop and hammering the main process.)
   useEffect(() => {
-    void refreshStatus()
+    let cancelled = false
+    let timer: number | null = null
+    let inFlight = false
+    const load = async () => {
+      if (inFlight) return
+      inFlight = true
+      try {
+        const next = await loadPuzzleStatus()
+        if (cancelled || !next) return
+        setStatus(next)
+        statusRef.current = next
+        if (next.importing) timer = window.setTimeout(load, 3000)
+      } finally {
+        inFlight = false
+      }
+    }
+    void load()
+    return () => {
+      cancelled = true
+      if (timer !== null) window.clearTimeout(timer)
+    }
   }, [])
+
+  // Debounced count of puzzles matching the current training selection.
+  useEffect(() => {
+    if (session !== null || !status?.playable) {
+      setMatchCount(null)
+      return
+    }
+    let cancelled = false
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        const result = await loadPuzzleCount({
+          mode,
+          tags: selectedTags,
+          ratingCenter: ratingCenterFor(statusRef.current?.userLevel ?? 1200, difficulty),
+          ratingWindow: 250,
+        })
+        if (!cancelled && result) setMatchCount(result.count)
+      })()
+    }, 350)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode, selectedTags, difficulty, status?.userLevel, status?.playable, session === null])
 
   const clearTimer = () => {
     if (timerRef.current !== null) {
@@ -153,15 +249,38 @@ export default function PuzzlesWorkspace({ theme }: Props) {
     setSession(next)
   }
 
-  const loadPuzzle = async (targetMode: PuzzleMode) => {
+  const applyRun = (next: RunStats | null) => {
+    sessionRunRef.current = next
+    setSessionRun(next)
+  }
+
+  const ensureRunStarted = () => {
+    if (!sessionRunRef.current) {
+      applyRun({ target: sessionTarget, attempted: 0, solved: 0, failed: 0, totalMs: 0, perTopic: {} })
+    }
+  }
+
+  const loadPuzzle = async (targetMode: PuzzleMode, overrides?: { tags?: string[] }) => {
     clearTimer()
     setLoading(true)
     setFeedback(null)
     setShowSolution(false)
+    const tags = overrides?.tags ?? selectedTags
+    const ratingCenter = ratingCenterFor(statusRef.current?.userLevel ?? 1200, difficulty)
+    const basePayload = { mode: targetMode, tags, ratingCenter, ratingWindow: 250 }
     try {
-      const next = await loadNextPuzzle({ mode: targetMode, excludeIds: recentIds })
+      const next = await loadNextPuzzle({ ...basePayload, excludeIds: recentIds })
       if (!next) {
         setFeedback({ kind: 'wrong', text: 'Puzzles are not available in this build.' })
+        return
+      }
+      if (next.error) {
+        setFeedback({ kind: 'wrong', text: `Could not load a puzzle: ${next.error}` })
+        return
+      }
+      if (next.importing && !next.puzzle) {
+        setFeedback({ kind: 'info', text: 'Importing the puzzle database… this happens once. Please wait a moment.' })
+        void refreshStatus()
         return
       }
       if (next.userLevel) {
@@ -169,14 +288,21 @@ export default function PuzzlesWorkspace({ theme }: Props) {
       }
       if (!next.puzzle) {
         setSessionState(null)
-        setFeedback({ kind: 'info', text: targetMode === 'due' ? 'No due puzzles right now. Try New puzzles.' : 'No new puzzles found for this level.' })
+        setFeedback({
+          kind: 'info',
+          text: tags.length > 0
+            ? 'No puzzles match these topics at this difficulty. Try “Easier” or clear a topic.'
+            : targetMode === 'due'
+              ? 'No due puzzles right now. Try New puzzles.'
+              : 'No new puzzles found for this level.',
+        })
         void refreshStatus()
         return
       }
       const prepared = preparePuzzle(next.puzzle)
       if (!prepared) {
         setRecentIds((prev) => [...prev, next.puzzle!.id].slice(-30))
-        const retry = await loadNextPuzzle({ mode: targetMode, excludeIds: [...recentIds, next.puzzle.id] })
+        const retry = await loadNextPuzzle({ ...basePayload, excludeIds: [...recentIds, next.puzzle.id] })
         const preparedRetry = retry?.puzzle ? preparePuzzle(retry.puzzle) : null
         if (!retry?.puzzle || !preparedRetry) {
           setSessionState(null)
@@ -184,11 +310,16 @@ export default function PuzzlesWorkspace({ theme }: Props) {
           return
         }
         if (retry.card) puzzleCardCacheRef.current.set(retry.puzzle.id, retry.card as PuzzleCardState)
+        ensureRunStarted()
         startPrepared(preparedRetry, targetMode)
         return
       }
       if (next.card) puzzleCardCacheRef.current.set(next.puzzle.id, next.card as PuzzleCardState)
+      ensureRunStarted()
       startPrepared(prepared, targetMode)
+    } catch (error) {
+      console.error('Failed to load puzzle', error)
+      setFeedback({ kind: 'wrong', text: 'Could not load a puzzle. Please try again.' })
     } finally {
       setLoading(false)
     }
@@ -349,8 +480,40 @@ export default function PuzzlesWorkspace({ theme }: Props) {
         setStatus((prev) => prev ? { ...prev, userLevel: saved.userLevel } : prev)
       }
       await refreshStatus()
+
+      // Record into the focused training run (if any) for the summary.
+      let nextRun: RunStats | null = null
+      const run = sessionRunRef.current
+      if (run) {
+        const solved = current.completed
+        nextRun = {
+          ...run,
+          attempted: run.attempted + 1,
+          solved: run.solved + (solved ? 1 : 0),
+          failed: run.failed + (solved ? 0 : 1),
+          totalMs: run.totalMs + attemptMeta.elapsedMs,
+          perTopic: { ...run.perTopic },
+        }
+        for (const tag of puzzleAllTags(current.prepared.puzzle)) {
+          const entry = nextRun.perTopic[tag] ?? { attempted: 0, solved: 0, failed: 0, ms: 0 }
+          nextRun.perTopic[tag] = {
+            attempted: entry.attempted + 1,
+            solved: entry.solved + (solved ? 1 : 0),
+            failed: entry.failed + (solved ? 0 : 1),
+            ms: entry.ms + attemptMeta.elapsedMs,
+          }
+        }
+        applyRun(nextRun)
+      }
+
       setSessionState(null)
       setShowSolution(false)
+      if (nextRun && nextRun.attempted >= nextRun.target) {
+        applyRun(null)
+        setSummary(nextRun)
+        setFeedback(null)
+        return
+      }
       setFeedback({ kind: 'info', text: `Saved (${ratingName}). ${current.completed ? 'Solved.' : 'Recorded as failed.'}` })
       await loadPuzzle(current.mode)
     } catch (error) {
@@ -360,9 +523,6 @@ export default function PuzzlesWorkspace({ theme }: Props) {
       setSaving(false)
     }
   }
-
-  // in-memory FSRS card cache (keeps scheduling correct within a session; server remains source of truth for due list)
-  const puzzleCardCacheRef = useRef<Map<string, PuzzleCardState>>(new Map())
 
   const currentPuzzle = session?.prepared.puzzle ?? null
   const boardFen = session?.fen ?? (currentPuzzle?.fen ?? new Chess().fen())
@@ -382,6 +542,55 @@ export default function PuzzlesWorkspace({ theme }: Props) {
 
   const dueCount = status?.dueCount ?? 0
   const freshCount = status?.freshCount ?? 0
+  const puzzleCategories = status?.categories ?? []
+  const groupedCategories = CATEGORY_KIND_ORDER
+    .map((kind) => ({
+      kind,
+      label: CATEGORY_KIND_LABELS[kind] ?? kind,
+      items: puzzleCategories.filter((c) => c.kind === kind).slice(0, CATEGORY_KIND_CAPS[kind] ?? 12),
+    }))
+    .filter((group) => group.items.length > 0)
+  const recommendations = status?.recommendations ?? []
+
+  const categoryLabelFor = (key: string): string =>
+    puzzleCategories.find((c) => c.key === key)?.label ?? humanizeTag(key)
+
+  const summaryDerived = useMemo(() => {
+    if (!summary || summary.attempted === 0) return null
+    const entries = Object.entries(summary.perTopic)
+      .filter(([, v]) => v.attempted > 0)
+      .map(([key, v]) => ({ key, ...v, rate: v.solved / v.attempted }))
+    const strongest = entries.length > 0
+      ? [...entries].sort((a, b) => b.rate - a.rate || b.attempted - a.attempted)[0]
+      : null
+    const weakest = entries.length > 0
+      ? [...entries].sort((a, b) => a.rate - b.rate || b.attempted - a.attempted)[0]
+      : null
+    return {
+      accuracy: Math.round((summary.solved / summary.attempted) * 100),
+      avgMs: Math.round(summary.totalMs / summary.attempted),
+      strongestLabel: strongest ? categoryLabelFor(strongest.key) : null,
+      weakestLabel: weakest ? categoryLabelFor(weakest.key) : null,
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [summary, puzzleCategories])
+
+  const importPct = status && status.totalBytes > 0
+    ? Math.min(100, Math.round((status.bytesRead / status.totalBytes) * 100))
+    : status && status.importedRows > 0
+      ? null
+      : null
+
+  const toggleTag = (key: string) => {
+    setSelectedTags((prev) => (prev.includes(key) ? prev.filter((t) => t !== key) : [...prev, key].slice(0, 6)))
+  }
+
+  const startSmartPick = (key: string) => {
+    setSummary(null)
+    applyRun(null)
+    setSelectedTags([key])
+    void loadPuzzle(mode, { tags: [key] })
+  }
 
   return (
     <>
@@ -392,12 +601,18 @@ export default function PuzzlesWorkspace({ theme }: Props) {
           onMove={session && session.awaitingUser && !session.completed && !session.failed ? handleMove : undefined}
           theme={theme}
           orientation={orientation}
+          topLabel={orientation === 'white' ? 'Opponent (Black)' : 'Opponent (White)'}
+          topSub={currentPuzzle ? `Puzzle #${currentPuzzle.id} · ${currentPuzzle.rating}` : 'Tactical Training'}
+          bottomLabel={orientation === 'white' ? 'You (White)' : 'You (Black)'}
+          bottomSub={session ? (session.completed ? 'Solved' : 'Find the best move') : `Level ${status?.userLevel ?? '...'}`}
         />
       </div>
 
-      <aside className="review" aria-label="Puzzles">
-        <div className="review-head">
-          <span className="studies-title">Puzzles</span>
+      <aside className="panel review" aria-label="Puzzles">
+        <div className="panel-head">
+          <div className="panel-title-wrap">
+            <span className="panel-title">Tactical Puzzles</span>
+          </div>
           <span className="puzzle-level">Level {status?.userLevel ?? '...'}</span>
         </div>
 
@@ -407,85 +622,268 @@ export default function PuzzlesWorkspace({ theme }: Props) {
         </div>
 
         {!session && (
-          <>
-            <p className="panel-empty">
-              {!status
-                ? 'Loading puzzles...'
-                : !status.csvExists
-                  ? 'Puzzle database not found. Place lichess_db_puzzle.csv in assets/.'
-                  : status.puzzleCount === 0
-                    ? 'Importing puzzle database...'
-                    : mode === 'due'
-                      ? `${dueCount} due puzzle${dueCount === 1 ? '' : 's'} available.`
-                      : `${freshCount} new puzzle${freshCount === 1 ? '' : 's'} near your level.`}
-            </p>
-            {status && status.csvExists && (
-              <p className="review-hint">Rated by Lichess puzzle rating. Your level adapts from results.</p>
+          <div className="puzzle-training">
+            {recommendations.length > 0 && (
+              <div className="smart-picks" aria-label="Recommended topics">
+                <span className="smart-picks-title">Smart picks for you</span>
+                {recommendations.map((rec) => (
+                  <button
+                    key={rec.key}
+                    type="button"
+                    className="smart-pick"
+                    title={`${rec.reason} · ${rec.count.toLocaleString()} puzzles`}
+                    onClick={() => startSmartPick(rec.key)}
+                  >
+                    <span className="smart-pick-label">{rec.label}</span>
+                    <span className="smart-pick-reason">{rec.reason}</span>
+                  </button>
+                ))}
+              </div>
             )}
-            {feedback && <p className={`review-feedback is-${feedback.kind}`}>{feedback.text}</p>}
-            <button
-              type="button"
-              className="review-primary"
-              onClick={() => void loadPuzzle(mode)}
-              disabled={loading || !status?.csvExists}
-            >
-              {loading ? 'Loading...' : mode === 'due' ? 'Start due review' : 'Next puzzle'}
-            </button>
-          </>
-        )}
 
-        {session && currentPuzzle && (
-          <>
-            <div className="review-progress">
-              <span>Puzzle rating {currentPuzzle.rating}</span>
-              <span>{playerLabel} to move</span>
-            </div>
-            <p className="review-line-name puzzle-title">{session.completed ? 'Solved' : session.failed ? 'Puzzle' : 'Find the best move'}</p>
-            <p className="review-side-note puzzle-meta">{formatPuzzleThemes(currentPuzzle) || 'Tactical puzzle'}</p>
-
-            <p className={`review-feedback is-${feedback?.kind ?? 'info'}`} aria-live="polite">
-              {feedback?.text ?? 'Your move.'}
-            </p>
-
-            <div className="review-stats">
-              <span>Mistakes: {session.mistakes}</span>
-              <span>Mode: {session.mode === 'due' ? 'Due review' : 'New'}</span>
+            <div className="train-controls">
+              <div className="puzzle-mode-switch train-difficulty" role="group" aria-label="Difficulty">
+                <button type="button" aria-pressed={difficulty === 'easier'} onClick={() => setDifficulty('easier')}>Easier</button>
+                <button type="button" aria-pressed={difficulty === 'level'} onClick={() => setDifficulty('level')}>My level</button>
+                <button type="button" aria-pressed={difficulty === 'harder'} onClick={() => setDifficulty('harder')}>Harder</button>
+              </div>
+              <label className="train-size">
+                <span>Session</span>
+                <select value={sessionTarget} onChange={(e) => setSessionTarget(Number(e.target.value))} aria-label="Session size">
+                  <option value={10}>10 puzzles</option>
+                  <option value={20}>20 puzzles</option>
+                  <option value={30}>30 puzzles</option>
+                </select>
+              </label>
             </div>
 
-            {showSolution && (
-              <p className="puzzle-solution" aria-label="Solution">
-                <span className="puzzle-solution-label">Solution</span> {solutionLine}
+            {status?.playable && (
+              <p className="train-match-line" aria-live="polite">
+                {selectedTags.length === 0
+                  ? matchCount !== null ? `${matchCount.toLocaleString()} puzzles near your level` : 'Counting puzzles…'
+                  : matchCount !== null
+                    ? `${matchCount.toLocaleString()} puzzles match · ${selectedTags.map((t) => categoryLabelFor(t)).join(' + ')}`
+                    : 'Counting matching puzzles…'}
+                {selectedTags.length > 0 && (
+                  <button type="button" className="train-clear" onClick={() => setSelectedTags([])}>
+                    Clear topics
+                  </button>
+                )}
               </p>
             )}
 
-            {!session.completed && !session.failed && (
-              <div className="puzzle-actions">
-                <button type="button" className="review-secondary" onClick={resetCurrent}>Retry</button>
-                <button type="button" className="review-secondary" onClick={revealSolution}>Reveal solution</button>
+            {groupedCategories.length > 0 && (
+              <div className="cat-groups" aria-label="Puzzle topics">
+                {groupedCategories.map((group) => (
+                  <div key={group.kind} className="cat-group">
+                    <span className="cat-group-label">{group.label}</span>
+                    <div className="cat-chips">
+                      {group.items.map((cat) => {
+                        const active = selectedTags.includes(cat.key)
+                        return (
+                          <button
+                            key={cat.key}
+                            type="button"
+                            className={`cat-chip${active ? ' is-active' : ''}`}
+                            aria-pressed={active}
+                            title={`${cat.label} · ${cat.count.toLocaleString()} puzzles`}
+                            onClick={() => toggleTag(cat.key)}
+                          >
+                            <span>{cat.label}</span>
+                            <span className="cat-chip-count">{formatCount(cat.count)}</span>
+                          </button>
+                        )
+                      })}
+                    </div>
+                  </div>
+                ))}
               </div>
             )}
+          </div>
+        )}
 
-            {(session.completed || session.failed) && (
-              <div className="review-rating">
-                <p className="review-rating-label">Rate this puzzle</p>
-                <div className="review-rating-buttons">
-                  <button type="button" className="review-rate is-again" disabled={saving} onClick={() => void handleRate('again')}>Again</button>
-                  <button type="button" className="review-rate is-hard" disabled={saving} onClick={() => void handleRate('hard')}>Hard</button>
-                  <button type="button" className="review-rate is-good" disabled={saving} onClick={() => void handleRate('good')}>Good</button>
-                  <button type="button" className="review-rate is-easy" disabled={saving} onClick={() => void handleRate('easy')}>Easy</button>
+        <div className="review-scroll scroll-area">
+          {!session && (
+            <div className="review-body">
+              <div className="review-summary-cards">
+                <div className="stat-tile">
+                  <span className="stat-tile-value">{status ? dueCount : '–'}</span>
+                  <span className="stat-tile-label">Due</span>
+                </div>
+                <div className="stat-tile">
+                  <span className="stat-tile-value">{status ? freshCount : '–'}</span>
+                  <span className="stat-tile-label">Near level</span>
+                </div>
+                <div className="stat-tile">
+                  <span className="stat-tile-value">{status ? status.stats.streak : '–'}</span>
+                  <span className="stat-tile-label">Streak</span>
                 </div>
               </div>
-            )}
 
-            {(session.completed || session.failed) && !showSolution && remainingLine === '' && null}
+              {(status?.error || status?.importError) && (
+                <div className="puzzle-error" role="alert">
+                  <span>{status.error ?? status.importError}</span>
+                  <button type="button" className="review-secondary" onClick={() => void refreshStatus()}>
+                    Retry
+                  </button>
+                </div>
+              )}
 
-            {!session.completed && !session.failed && (
-              <button type="button" className="review-secondary puzzle-skip" onClick={() => { clearTimer(); setSessionState(null); setShowSolution(false); setFeedback(null); }}>
-                Back
+              {status?.importing && !status.playable && (
+                <div className="puzzle-import" aria-live="polite">
+                  <span>
+                    Importing puzzle database… {importPct !== null ? `${importPct}%` : ''}
+                    {status.importedRows > 0 ? ` · ${status.importedRows.toLocaleString()} puzzles` : ''}
+                  </span>
+                  <span className="puzzle-import-note">This happens once; puzzles will load from the local database afterwards.</span>
+                </div>
+              )}
+
+              {status?.importing && status.playable && (
+                <p className="review-hint">Finishing puzzle categories in the background — you can train with themes right away.</p>
+              )}
+
+              {summary && summaryDerived && (
+                <div className="session-summary" aria-label="Session summary">
+                  <p className="session-summary-title">Session complete</p>
+                  <div className="review-stats-grid">
+                    <div className="stat-tile">
+                      <span className="stat-tile-value">{summary.solved}/{summary.attempted}</span>
+                      <span className="stat-tile-label">Solved</span>
+                    </div>
+                    <div className="stat-tile">
+                      <span className="stat-tile-value">{summaryDerived.accuracy}%</span>
+                      <span className="stat-tile-label">Accuracy</span>
+                    </div>
+                    <div className="stat-tile">
+                      <span className="stat-tile-value">{(summaryDerived.avgMs / 1000).toFixed(1)}s</span>
+                      <span className="stat-tile-label">Avg solving time</span>
+                    </div>
+                    <div className="stat-tile">
+                      <span className="stat-tile-value">{summary.failed}</span>
+                      <span className="stat-tile-label">Failed</span>
+                    </div>
+                  </div>
+                  {(summaryDerived.strongestLabel || summaryDerived.weakestLabel) && (
+                    <p className="session-summary-topics">
+                      {summaryDerived.strongestLabel && <span>Strongest: <strong>{summaryDerived.strongestLabel}</strong></span>}
+                      {summaryDerived.weakestLabel && summaryDerived.weakestLabel !== summaryDerived.strongestLabel && (
+                        <span>Needs work: <strong>{summaryDerived.weakestLabel}</strong></span>
+                      )}
+                    </p>
+                  )}
+                  <div className="session-summary-actions">
+                    <button
+                      type="button"
+                      className="review-primary"
+                      onClick={() => {
+                        setSummary(null)
+                        applyRun(null)
+                        void loadPuzzle(mode)
+                      }}
+                    >
+                      Train again
+                    </button>
+                    <button type="button" className="review-secondary" onClick={() => setSummary(null)}>
+                      Done
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <p className="review-hint">
+                {!status
+                  ? 'Loading puzzles…'
+                  : status.error
+                    ? 'Puzzle database unavailable — see the message above.'
+                    : !status.csvExists && !status.playable
+                      ? 'Puzzle database not found. Place lichess_db_puzzle.csv in assets/.'
+                      : status.importing && !status.playable
+                        ? 'Importing puzzle database…'
+                        : mode === 'due'
+                          ? `${dueCount} due puzzle${dueCount === 1 ? '' : 's'} available.`
+                          : `${freshCount.toLocaleString()} new puzzle${freshCount === 1 ? '' : 's'} near your level.`}
+              </p>
+
+              {feedback && <p className={`review-feedback is-${feedback.kind}`}>{feedback.text}</p>}
+
+              <button
+                type="button"
+                className="review-primary"
+                onClick={() => void loadPuzzle(mode)}
+                disabled={loading || !status?.playable}
+              >
+                {loading ? 'Loading…' : mode === 'due' ? 'Start Due Review' : 'Next Puzzle'}
               </button>
-            )}
-          </>
-        )}
+            </div>
+          )}
+
+          {session && currentPuzzle && (
+            <div className="review-body">
+              <div className="review-session-head">
+                <div className="review-progress">
+                  <span>Rating {currentPuzzle.rating}</span>
+                  <span>{playerLabel} to move</span>
+                </div>
+                <p className="review-line-name">{session.completed ? 'Solved' : session.failed ? 'Puzzle' : 'Find the best move'}</p>
+                <p className="review-side-note">{formatPuzzleThemes(currentPuzzle) || 'Tactical puzzle'}</p>
+                {sessionRun && (
+                  <p className="review-side-note">
+                    Puzzle {Math.min(sessionRun.attempted + 1, sessionRun.target)} of {sessionRun.target} · {sessionRun.solved} solved
+                  </p>
+                )}
+              </div>
+
+              <p className={`review-feedback is-${feedback?.kind ?? 'info'}`} aria-live="polite">
+                {feedback?.text ?? 'Your move.'}
+              </p>
+
+              <div className="review-stats-grid">
+                <div className="stat-tile">
+                  <span className="stat-tile-value">{session.mistakes}</span>
+                  <span className="stat-tile-label">Mistakes</span>
+                </div>
+                <div className="stat-tile">
+                  <span className="stat-tile-value">{session.mode === 'due' ? 'Due' : 'New'}</span>
+                  <span className="stat-tile-label">Mode</span>
+                </div>
+              </div>
+
+              {showSolution && (
+                <p className="puzzle-solution" aria-label="Solution">
+                  <span className="puzzle-solution-label">Solution</span> {solutionLine}
+                </p>
+              )}
+
+              {!session.completed && !session.failed && (
+                <div className="puzzle-actions">
+                  <button type="button" className="review-secondary" onClick={resetCurrent}>Retry</button>
+                  <button type="button" className="review-secondary" onClick={revealSolution}>Reveal Solution</button>
+                </div>
+              )}
+
+              {(session.completed || session.failed) && (
+                <div className="review-rating">
+                  <p className="review-rating-label">Rate This Puzzle (FSRS)</p>
+                  <div className="review-rating-buttons">
+                    <button type="button" className="review-rate is-again" disabled={saving} onClick={() => void handleRate('again')}>Again</button>
+                    <button type="button" className="review-rate is-hard" disabled={saving} onClick={() => void handleRate('hard')}>Hard</button>
+                    <button type="button" className="review-rate is-good" disabled={saving} onClick={() => void handleRate('good')}>Good</button>
+                    <button type="button" className="review-rate is-easy" disabled={saving} onClick={() => void handleRate('easy')}>Easy</button>
+                  </div>
+                </div>
+              )}
+
+              {(session.completed || session.failed) && !showSolution && remainingLine === '' && null}
+
+              {!session.completed && !session.failed && (
+                <button type="button" className="review-secondary" onClick={() => { clearTimer(); setSessionState(null); setShowSolution(false); setFeedback(null); }}>
+                  Back
+                </button>
+              )}
+            </div>
+          )}
+        </div>
 
         {status && (
           <div className="puzzle-stats-footer">

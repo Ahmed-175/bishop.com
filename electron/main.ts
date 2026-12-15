@@ -1,8 +1,8 @@
 import { app, BrowserWindow, ipcMain, shell } from 'electron'
 import { DatabaseSync } from 'node:sqlite'
-import { createReadStream, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
-import { createInterface } from 'node:readline'
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
+import { Worker } from 'node:worker_threads'
 
 const devServerUrl = process.env.VITE_DEV_SERVER_URL
 const isDev = Boolean(devServerUrl)
@@ -56,6 +56,8 @@ type PuzzleRow = {
   popularity: number
   themes: string
   gameUrl: string
+  openingTags: string
+  moveCount: number
 }
 
 type PuzzleCardRow = {
@@ -106,7 +108,29 @@ type PuzzleStateRow = {
 }
 
 let reviewDb: DatabaseSync | null = null
-let puzzlesImportPromise: Promise<{ imported: boolean; total: number }> | null = null
+let puzzleWorker: Worker | null = null
+let puzzleImportState: {
+  importing: boolean
+  phase: 'idle' | 'importing' | 'indexing' | 'ready' | 'error'
+  importedRows: number
+  bytesRead: number
+  totalBytes: number
+  error: string | null
+} = {
+  importing: false,
+  phase: 'idle',
+  importedRows: 0,
+  bytesRead: 0,
+  totalBytes: 0,
+  error: null,
+}
+
+// In-memory caches so status polls never trigger expensive full-table scans
+// of the 6.2M-row puzzles table on the main-process thread.
+let puzzleCountsCache: { at: number; level: number; total: number; due: number; fresh: number } | null = null
+let puzzleCategoriesCache: Array<{ key: string; kind: string; label: string; count: number }> | null = null
+let puzzleFtsAvailableCache: boolean | null = null
+let puzzleFtsAttemptedThisRun = false
 
 const PUZZLE_RATING_MIN = 400
 const PUZZLE_RATING_MAX = 3200
@@ -116,11 +140,6 @@ const PUZZLE_MAX_LEVEL = 2800
 
 function clamp(n: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, n))
-}
-
-function parseCsvLine(line: string): string[] {
-  // Lichess puzzle CSV is simple (no quoted commas in observed schema). Keep parser lightweight.
-  return line.split(',')
 }
 
 function getMeta(db: DatabaseSync, key: string): string | null {
@@ -163,10 +182,25 @@ function ensurePuzzleSchema(db: DatabaseSync): void {
       rating_deviation INTEGER NOT NULL,
       popularity INTEGER NOT NULL,
       themes TEXT NOT NULL,
-      game_url TEXT NOT NULL
+      game_url TEXT NOT NULL,
+      opening_tags TEXT NOT NULL DEFAULT '',
+      move_count INTEGER NOT NULL DEFAULT 0
     );
-    CREATE INDEX IF NOT EXISTS idx_puzzles_rating ON puzzles(rating);
-    CREATE INDEX IF NOT EXISTS idx_puzzles_popularity ON puzzles(popularity);
+    CREATE TABLE IF NOT EXISTS puzzle_categories (
+      key TEXT PRIMARY KEY,
+      kind TEXT NOT NULL,
+      label TEXT NOT NULL,
+      count INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS puzzle_topic_stats (
+      topic_key TEXT PRIMARY KEY,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      solved INTEGER NOT NULL DEFAULT 0,
+      failed INTEGER NOT NULL DEFAULT 0,
+      total_time_ms INTEGER NOT NULL DEFAULT 0,
+      total_mistakes INTEGER NOT NULL DEFAULT 0,
+      last_practiced TEXT
+    );
     CREATE TABLE IF NOT EXISTS puzzle_cards (
       puzzle_id TEXT PRIMARY KEY,
       due TEXT NOT NULL,
@@ -219,102 +253,161 @@ function ensurePuzzleSchema(db: DatabaseSync): void {
       updated_at TEXT NOT NULL
     );
   `)
+  // Safe non-destructive migrations for existing databases.
+  if (!tableHasColumn(db, 'puzzles', 'opening_tags')) {
+    db.exec("ALTER TABLE puzzles ADD COLUMN opening_tags TEXT NOT NULL DEFAULT ''")
+  }
+  if (!tableHasColumn(db, 'puzzles', 'move_count')) {
+    db.exec('ALTER TABLE puzzles ADD COLUMN move_count INTEGER NOT NULL DEFAULT 0')
+  }
   ensurePuzzleState(db)
 }
 
-async function importPuzzlesIfNeeded(db: DatabaseSync): Promise<{ imported: boolean; total: number }> {
-  ensurePuzzleSchema(db)
-  const csvPath = puzzlesCsvPath()
-  if (!existsSync(csvPath)) {
-    const total = (db.prepare('SELECT COUNT(*) AS count FROM puzzles').get() as { count: number }).count
-    return { imported: false, total }
-  }
-
+function getCsvFingerprint(csvPath: string): { exists: boolean; size: number; fingerprint: string } {
+  if (!existsSync(csvPath)) return { exists: false, size: 0, fingerprint: '' }
   const stat = statSync(csvPath)
-  const fingerprint = `${stat.size}:${Math.floor(stat.mtimeMs)}`
-  const existingFingerprint = getMeta(db, 'puzzles_csv_fingerprint')
-  const existingCount = (db.prepare('SELECT COUNT(*) AS count FROM puzzles').get() as { count: number }).count
-  if (existingFingerprint === fingerprint && existingCount > 0) {
-    return { imported: false, total: existingCount }
-  }
-
-  // Import from CSV (streamed). Preserve CSV file; only populate SQLite.
-  const insert = db.prepare(
-    `INSERT INTO puzzles (id, fen, moves, rating, rating_deviation, popularity, themes, game_url)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(id) DO UPDATE SET
-       fen = excluded.fen,
-       moves = excluded.moves,
-       rating = excluded.rating,
-       rating_deviation = excluded.rating_deviation,
-       popularity = excluded.popularity,
-       themes = excluded.themes,
-       game_url = excluded.game_url`
-  )
-
-  db.exec('BEGIN')
-  let total = 0
-  let header = true
-  try {
-    const stream = createReadStream(csvPath, { encoding: 'utf8' })
-    const rl = createInterface({ input: stream, crlfDelay: Infinity })
-    let batch = 0
-    for await (const line of rl) {
-      if (header) {
-        header = false
-        continue
-      }
-      if (!line) continue
-      const cols = parseCsvLine(line)
-      // PuzzleId,FEN,Moves,Rating,RatingDeviation,Popularity,NbPlays,Themes,GameUrl,OpeningTags
-      const id = cols[0]?.trim()
-      const fen = cols[1]?.trim()
-      const moves = cols[2]?.trim()
-      if (!id || !fen || !moves) continue
-      const rating = Number(cols[3] || 0)
-      if (!Number.isFinite(rating)) continue
-      const ratingDeviation = Number(cols[4] || 0)
-      const popularity = Number(cols[5] || 0)
-      const themes = (cols[7] || '').trim()
-      const gameUrl = (cols[8] || '').trim()
-      insert.run(
-        id,
-        fen,
-        moves,
-        clamp(Math.round(rating), PUZZLE_RATING_MIN, PUZZLE_RATING_MAX),
-        Number.isFinite(ratingDeviation) ? Math.max(0, Math.round(ratingDeviation)) : 0,
-        Number.isFinite(popularity) ? Math.max(0, Math.round(popularity)) : 0,
-        themes,
-        gameUrl,
-      )
-      total += 1
-      batch += 1
-      if (batch >= 5000) {
-        batch = 0
-        // Yield to event loop occasionally during very large imports.
-        await new Promise((resolve) => setImmediate(resolve))
-      }
-    }
-    setMeta(db, 'puzzles_csv_fingerprint', fingerprint)
-    setMeta(db, 'puzzles_imported_at', new Date().toISOString())
-    setMeta(db, 'puzzles_count', String(total))
-    db.exec('COMMIT')
-  } catch (error) {
-    db.exec('ROLLBACK')
-    throw error
-  }
-
-  return { imported: true, total }
+  return { exists: true, size: stat.size, fingerprint: `${stat.size}:${Math.floor(stat.mtimeMs)}` }
 }
 
-function ensurePuzzlesReady(db: DatabaseSync): Promise<{ imported: boolean; total: number }> {
-  if (!puzzlesImportPromise) {
-    puzzlesImportPromise = importPuzzlesIfNeeded(db).catch((error) => {
-      puzzlesImportPromise = null
-      throw error
-    })
+function getCachedPuzzleCount(db: DatabaseSync): number {
+  const metaVal = Number(getMeta(db, 'puzzles_count') ?? '')
+  if (Number.isFinite(metaVal) && metaVal > 0) return metaVal
+  const row = db.prepare('SELECT MAX(rowid) AS maxId FROM puzzles').get() as { maxId: number | null }
+  return row?.maxId ?? 0
+}
+
+function ensurePuzzleImportStarted(db: DatabaseSync): void {
+  if (puzzleWorker) return
+  const csvPath = puzzlesCsvPath()
+  const { exists, size, fingerprint } = getCsvFingerprint(csvPath)
+  if (!exists) {
+    puzzleImportState = { importing: false, phase: 'idle', importedRows: 0, bytesRead: 0, totalBytes: 0, error: null }
+    return
   }
-  return puzzlesImportPromise
+
+  const existingFingerprint = getMeta(db, 'puzzles_csv_fingerprint')
+  const importComplete = getMeta(db, 'puzzles_import_complete') === '1'
+  const categoriesReady = getMeta(db, 'puzzles_categories_ready') === '1'
+  const ftsReady = getMeta(db, 'puzzles_fts_ready') === '1'
+  const approxCount = getCachedPuzzleCount(db)
+
+  // Already imported & categorized for this CSV — never touch the CSV again.
+  // FTS is optional (LIKE fallback exists), so a failed/slow FTS build must
+  // never make every app launch redo the whole backfill.
+  if (existingFingerprint === fingerprint && importComplete && categoriesReady && approxCount > 0) {
+    if (!ftsReady && !puzzleFtsAttemptedThisRun) {
+      // One opportunistic FTS-only pass per run (reads from DB, not the CSV).
+      puzzleFtsAttemptedThisRun = true
+      startPuzzleWorker(db, csvPath, size, fingerprint, 'fts', 0)
+      return
+    }
+    puzzleImportState = { importing: false, phase: 'ready', importedRows: approxCount, bytesRead: size, totalBytes: size, error: null }
+    return
+  }
+
+  // Legacy DB already had this exact CSV imported before our schema upgrade: backfill opening tags/categories without re-importing puzzles.
+  const mode: 'full' | 'backfill' =
+    existingFingerprint === fingerprint && approxCount > 0 ? 'backfill' : 'full'
+  const resumeRows = mode === 'backfill' ? Math.max(0, Number(getMeta(db, 'puzzles_backfill_done_rows') ?? '') || 0) : 0
+
+  startPuzzleWorker(db, csvPath, size, fingerprint, mode, resumeRows)
+}
+
+function startPuzzleWorker(
+  db: DatabaseSync,
+  csvPath: string,
+  size: number,
+  fingerprint: string,
+  mode: 'full' | 'backfill' | 'fts',
+  resumeRows: number,
+): void {
+  if (puzzleWorker) return
+  const workerPath = path.join(__dirname, 'puzzleWorker.js')
+  if (!existsSync(workerPath)) {
+    puzzleImportState = {
+      importing: false,
+      phase: 'error',
+      importedRows: 0,
+      bytesRead: 0,
+      totalBytes: size,
+      error: 'Puzzle importer worker missing from build.',
+    }
+    return
+  }
+
+  puzzleImportState = {
+    importing: true,
+    phase: mode === 'fts' ? 'indexing' : 'importing',
+    importedRows: getCachedPuzzleCount(db),
+    bytesRead: 0,
+    totalBytes: size,
+    error: null,
+  }
+
+  const worker = new Worker(workerPath, {
+    workerData: {
+      dbPath: reviewDbPath(),
+      csvPath,
+      fingerprint,
+      mode,
+      resumeRows,
+    },
+  })
+  puzzleWorker = worker
+
+  worker.on('message', (msg: { type: string; phase?: 'importing' | 'indexing'; importedRows?: number; bytesRead?: number; totalBytes?: number; totalCount?: number; message?: string }) => {
+    if (msg.type === 'progress') {
+      puzzleImportState = {
+        importing: true,
+        phase: msg.phase ?? 'importing',
+        importedRows: msg.importedRows ?? 0,
+        bytesRead: msg.bytesRead ?? 0,
+        totalBytes: msg.totalBytes ?? size,
+        error: null,
+      }
+    } else if (msg.type === 'done') {
+      puzzleImportState = {
+        importing: false,
+        phase: 'ready',
+        importedRows: msg.totalCount ?? msg.importedRows ?? 0,
+        bytesRead: size,
+        totalBytes: size,
+        error: null,
+      }
+      puzzleWorker = null
+    } else if (msg.type === 'error') {
+      puzzleImportState = {
+        ...puzzleImportState,
+        importing: false,
+        phase: 'error',
+        error: msg.message ?? 'Failed to import puzzle database.',
+      }
+      puzzleWorker = null
+    }
+  })
+
+  worker.on('error', (err) => {
+    console.error('Puzzle worker error:', err)
+    puzzleImportState = {
+      ...puzzleImportState,
+      importing: false,
+      phase: 'error',
+      error: err instanceof Error ? err.message : String(err),
+    }
+    puzzleWorker = null
+  })
+
+  worker.on('exit', (code) => {
+    if (code !== 0 && puzzleWorker === worker) {
+      puzzleImportState = {
+        ...puzzleImportState,
+        importing: false,
+        phase: 'error',
+        error: `Puzzle import worker exited with code ${code}.`,
+      }
+      puzzleWorker = null
+    }
+  })
 }
 
 function getReviewDb(): DatabaseSync {
@@ -322,8 +415,10 @@ function getReviewDb(): DatabaseSync {
   mkdirSync(app.getPath('userData'), { recursive: true })
   const db = new DatabaseSync(reviewDbPath())
   db.exec(`
+    PRAGMA busy_timeout = 10000;
     PRAGMA journal_mode = WAL;
     PRAGMA synchronous = NORMAL;
+    PRAGMA cache_size = -16000;
     CREATE TABLE IF NOT EXISTS review_cards (
       variation_id TEXT PRIMARY KEY,
       study_id TEXT NOT NULL,
@@ -382,10 +477,14 @@ function getReviewDb(): DatabaseSync {
       expected_moves INTEGER NOT NULL,
       completed INTEGER NOT NULL,
       failed INTEGER NOT NULL,
-      rating INTEGER NOT NULL
+      rating INTEGER NOT NULL,
+      move_times_json TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_review_attempts_variation ON review_attempts(variation_id, reviewed_at);
   `)
+  if (!tableHasColumn(db, 'review_attempts', 'move_times_json')) {
+    db.exec('ALTER TABLE review_attempts ADD COLUMN move_times_json TEXT')
+  }
   ensurePuzzleSchema(db)
   reviewDb = db
   return db
@@ -423,109 +522,340 @@ function getPuzzleState(db: DatabaseSync): PuzzleStateRow {
   return row
 }
 
+function isPuzzleImportReady(db: DatabaseSync): boolean {
+  return (
+    getMeta(db, 'puzzles_import_complete') === '1' &&
+    getMeta(db, 'puzzles_categories_ready') === '1' &&
+    getCachedPuzzleCount(db) > 0
+  )
+}
+
 function getPuzzleCounts(db: DatabaseSync, userLevel: number): { total: number; due: number; fresh: number } {
+  const nowMs = Date.now()
+  const cachedTotal = getCachedPuzzleCount(db)
+  const total = cachedTotal > 0 ? cachedTotal : (db.prepare('SELECT COUNT(*) AS count FROM puzzles').get() as { count: number }).count
+
+  // Serve cached counts while importing / within 60s: the fresh-count query
+  // range-scans the puzzles table and must never run on every status poll.
+  if (puzzleCountsCache && puzzleCountsCache.level === userLevel && nowMs - puzzleCountsCache.at < 60000) {
+    return { total, due: puzzleCountsCache.due, fresh: puzzleCountsCache.fresh }
+  }
+
   const now = new Date().toISOString()
   const window = 250
   const minR = clamp(userLevel - window, PUZZLE_RATING_MIN, PUZZLE_RATING_MAX)
   const maxR = clamp(userLevel + window, PUZZLE_RATING_MIN, PUZZLE_RATING_MAX)
-  const total = (db.prepare('SELECT COUNT(*) AS count FROM puzzles').get() as { count: number }).count
-  const due = (
-    db
-      .prepare(
-        `SELECT COUNT(*) AS count
-         FROM puzzle_cards c
-         JOIN puzzles p ON p.id = c.puzzle_id
-         WHERE c.due <= ? AND p.rating BETWEEN ? AND ?`,
-      )
-      .get(now, minR, maxR) as { count: number }
-  ).count
-  const fresh = (
-    db
-      .prepare(
-        `SELECT COUNT(*) AS count
-         FROM puzzles p
-         LEFT JOIN puzzle_cards c ON c.puzzle_id = p.id
-         WHERE c.puzzle_id IS NULL AND p.rating BETWEEN ? AND ?`,
-      )
-      .get(minR, maxR) as { count: number }
-  ).count
+  const ready = isPuzzleImportReady(db)
+  const due = ready
+    ? (
+        db
+          .prepare(
+            `SELECT COUNT(*) AS count
+             FROM puzzle_cards c
+             JOIN puzzles p ON p.id = c.puzzle_id
+             WHERE c.due <= ? AND p.rating BETWEEN ? AND ?`,
+          )
+          .get(now, minR, maxR) as { count: number }
+      ).count
+    : (db.prepare('SELECT COUNT(*) AS count FROM puzzle_cards WHERE due <= ?').get(now) as { count: number }).count
+  const fresh = ready
+    ? (
+        db
+          .prepare(
+            `SELECT COUNT(*) AS count
+             FROM puzzles p
+             LEFT JOIN puzzle_cards c ON c.puzzle_id = p.id
+             WHERE c.puzzle_id IS NULL AND p.rating BETWEEN ? AND ?`,
+          )
+          .get(minR, maxR) as { count: number }
+      ).count
+    : puzzleCountsCache?.fresh ?? 0
+  puzzleCountsCache = { at: nowMs, level: userLevel, total, due, fresh }
   return { total, due, fresh }
 }
 
+type PuzzleCategoryRow = { key: string; kind: string; label: string; count: number }
+
+function getPuzzleCategories(db: DatabaseSync): PuzzleCategoryRow[] {
+  if (puzzleCategoriesCache) return puzzleCategoriesCache
+  if (!isPuzzleImportReady(db)) return []
+  try {
+    const rows = db
+      .prepare('SELECT key, kind, label, count FROM puzzle_categories ORDER BY kind ASC, count DESC LIMIT 600')
+      .all() as unknown as PuzzleCategoryRow[]
+    puzzleCategoriesCache = rows
+    return rows
+  } catch {
+    return []
+  }
+}
+
+type PuzzleTopicStatRow = {
+  topicKey: string
+  attempts: number
+  solved: number
+  failed: number
+  totalTimeMs: number
+  totalMistakes: number
+  lastPracticed: string | null
+}
+
+function getPuzzleTopicStats(db: DatabaseSync): PuzzleTopicStatRow[] {
+  try {
+    return db
+      .prepare(
+        `SELECT topic_key AS topicKey, attempts, solved, failed,
+                total_time_ms AS totalTimeMs, total_mistakes AS totalMistakes, last_practiced AS lastPracticed
+         FROM puzzle_topic_stats WHERE attempts > 0`,
+      )
+      .all() as unknown as PuzzleTopicStatRow[]
+  } catch {
+    return []
+  }
+}
+
+function buildPuzzleRecommendations(
+  db: DatabaseSync,
+  categories: PuzzleCategoryRow[],
+): Array<{ key: string; kind: string; label: string; count: number; reason: string }> {
+  const stats = getPuzzleTopicStats(db)
+  if (stats.length === 0) return []
+  const byKey = new Map(categories.map((c) => [c.key, c]))
+  const practiced = new Set(stats.map((s) => s.topicKey))
+  const weak = stats
+    .filter((s) => s.attempts >= 3 && s.failed / Math.max(1, s.attempts) >= 0.35)
+    .sort((a, b) => b.failed / Math.max(1, b.attempts) - a.failed / Math.max(1, a.attempts) || b.attempts - a.attempts)
+    .slice(0, 3)
+    .map((s) => {
+      const cat = byKey.get(s.topicKey)
+      const failPct = Math.round((s.failed / Math.max(1, s.attempts)) * 100)
+      return {
+        key: s.topicKey,
+        kind: cat?.kind ?? 'motif',
+        label: cat?.label ?? s.topicKey,
+        count: cat?.count ?? 0,
+        reason: `${failPct}% failed · ${s.attempts} attempts`,
+      }
+    })
+  const neglected = categories
+    .filter((c) => ['phase', 'motif', 'mate', 'endgame'].includes(c.kind) && c.count >= 5000 && !practiced.has(c.key))
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 2)
+    .map((c) => ({ key: c.key, kind: c.kind, label: c.label, count: c.count, reason: 'Not practiced yet' }))
+  return [...weak, ...neglected].slice(0, 4)
+}
+
+function puzzleFtsAvailable(db: DatabaseSync): boolean {
+  if (puzzleFtsAvailableCache !== null) return puzzleFtsAvailableCache
+  try {
+    const row = db
+      .prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type IN ('table','view') AND name = 'puzzles_fts'")
+      .get() as { count: number }
+    puzzleFtsAvailableCache = row.count > 0 && getMeta(db, 'puzzles_fts_ready') === '1'
+  } catch {
+    puzzleFtsAvailableCache = false
+  }
+  return puzzleFtsAvailableCache
+}
+
+function sanitizeTags(tags: string[]): string[] {
+  const out = new Set<string>()
+  for (const tag of tags.slice(0, 6)) {
+    const clean = String(tag).trim().replace(/\s+/g, '')
+    if (clean && clean.length <= 80 && !clean.includes("'") && !clean.includes('"')) out.add(clean)
+  }
+  return [...out]
+}
+
+function buildFtsQuery(tags: string[]): string | null {
+  const tokens = new Set<string>()
+  for (const tag of tags) {
+    for (const token of tag.split(/[^A-Za-z0-9_]+/)) {
+      if (token.length >= 2) tokens.add(token)
+    }
+  }
+  if (tokens.size === 0) return null
+  return [...tokens].map((t) => `"${t}"`).join(' AND ')
+}
+
+type PuzzleFilterOptions = {
+  mode: 'new' | 'due'
+  tags: string[]
+  ratingCenter: number
+  ratingWindow: number
+  excludeIds: string[]
+}
+
+function filteredPuzzleQuery(db: DatabaseSync, opts: PuzzleFilterOptions, minR: number, maxR: number, limit: number): PuzzleRow[] {
+  const selectCols = `p.id, p.fen, p.moves, p.rating, p.rating_deviation AS ratingDeviation, p.popularity, p.themes, p.game_url AS gameUrl, p.opening_tags AS openingTags, p.move_count AS moveCount`
+  const now = new Date().toISOString()
+  const modeWhere = opts.mode === 'due' ? 'c.due <= ?' : 'c.puzzle_id IS NULL'
+  const modeJoin = opts.mode === 'due' ? 'JOIN puzzle_cards c ON c.puzzle_id = p.id' : 'LEFT JOIN puzzle_cards c ON c.puzzle_id = p.id'
+
+  if (puzzleFtsAvailable(db)) {
+    const ftsQuery = buildFtsQuery(opts.tags)
+    if (ftsQuery) {
+      try {
+        const sql = opts.mode === 'due'
+          ? `SELECT ${selectCols} FROM puzzles_fts f JOIN puzzles p ON p.rowid = f.rowid ${modeJoin} WHERE puzzles_fts MATCH ? AND ${modeWhere} AND p.rating BETWEEN ? AND ? LIMIT ?`
+          : `SELECT ${selectCols} FROM puzzles_fts f JOIN puzzles p ON p.rowid = f.rowid ${modeJoin} WHERE puzzles_fts MATCH ? AND ${modeWhere} AND p.rating BETWEEN ? AND ? LIMIT ?`
+        const params = opts.mode === 'due' ? [ftsQuery, now, minR, maxR, limit] : [ftsQuery, minR, maxR, limit]
+        return db.prepare(sql).all(...params) as unknown as PuzzleRow[]
+      } catch {
+        puzzleFtsAvailableCache = false
+      }
+    }
+  }
+
+  // LIKE/instr fallback (themes/opening_tags column scan, capped by LIMIT).
+  const tagClauses = opts.tags.map(() => `(instr(' ' || p.themes || ' ', ?) > 0 OR instr(' ' || p.opening_tags || ' ', ?) > 0)`)
+  const tagParams = opts.tags.flatMap((t) => [` ${t} `, ` ${t} `])
+  const where = [modeWhere, 'p.rating BETWEEN ? AND ?', ...tagClauses].join(' AND ')
+  const sql = `SELECT ${selectCols} FROM puzzles p ${modeJoin} WHERE ${where} LIMIT ?`
+  const params = opts.mode === 'due' ? [now, minR, maxR, ...tagParams, limit] : [minR, maxR, ...tagParams, limit]
+  return db.prepare(sql).all(...params) as unknown as PuzzleRow[]
+}
+
+function pickPuzzleFiltered(db: DatabaseSync, opts: PuzzleFilterOptions): PuzzleRow | null {
+  const exclude = new Set(opts.excludeIds.filter(Boolean))
+  const windows = [opts.ratingWindow, Math.round(opts.ratingWindow * 1.8), Math.round(opts.ratingWindow * 3), 4000]
+  for (const window of windows) {
+    const minR = clamp(opts.ratingCenter - window, PUZZLE_RATING_MIN, PUZZLE_RATING_MAX)
+    const maxR = clamp(opts.ratingCenter + window, PUZZLE_RATING_MIN, PUZZLE_RATING_MAX)
+    const rows = filteredPuzzleQuery(db, opts, minR, maxR, 300)
+    const pool = (rows.filter((row) => !exclude.has(row.id)).length > 0 ? rows.filter((row) => !exclude.has(row.id)) : rows)
+    if (pool.length > 0) {
+      const scored = [...pool].sort((a, b) => {
+        const dist = Math.abs(a.rating - opts.ratingCenter) - Math.abs(b.rating - opts.ratingCenter)
+        if (dist !== 0) return dist
+        return b.popularity - a.popularity
+      })
+      const top = scored.slice(0, Math.min(scored.length, 40))
+      return top[Math.floor(Math.random() * top.length)] ?? top[0] ?? null
+    }
+  }
+  return null
+}
+
+function countMatchingPuzzles(db: DatabaseSync, opts: Omit<PuzzleFilterOptions, 'excludeIds'>): number {
+  const minR = clamp(opts.ratingCenter - opts.ratingWindow, PUZZLE_RATING_MIN, PUZZLE_RATING_MAX)
+  const maxR = clamp(opts.ratingCenter + opts.ratingWindow, PUZZLE_RATING_MIN, PUZZLE_RATING_MAX)
+  const now = new Date().toISOString()
+  const modeWhere = opts.mode === 'due' ? 'c.due <= ?' : 'c.puzzle_id IS NULL'
+  const modeJoin = opts.mode === 'due' ? 'JOIN puzzle_cards c ON c.puzzle_id = p.id' : 'LEFT JOIN puzzle_cards c ON c.puzzle_id = p.id'
+  const selectCols = 'p.id'
+
+  if (puzzleFtsAvailable(db)) {
+    const ftsQuery = buildFtsQuery(opts.tags)
+    if (ftsQuery) {
+      try {
+        const sql = `SELECT COUNT(*) AS count FROM puzzles_fts f JOIN puzzles p ON p.rowid = f.rowid ${modeJoin} WHERE puzzles_fts MATCH ? AND ${modeWhere} AND p.rating BETWEEN ? AND ?`
+        const params = opts.mode === 'due' ? [ftsQuery, now, minR, maxR] : [ftsQuery, minR, maxR]
+        return (db.prepare(sql).get(...params) as { count: number }).count
+      } catch {
+        puzzleFtsAvailableCache = false
+      }
+    }
+  }
+
+  // No FTS yet: a precise instr-scan count over a rating window took ~11s on
+  // the real DB. For a single topic, the precomputed category count is exact
+  // for the topic pool and instant; multi-topic counts use a low cap.
+  if (opts.tags.length === 1) {
+    const cat = getPuzzleCategories(db).find((c) => c.key === opts.tags[0])
+    if (cat) {
+      return opts.mode === 'due' ? Math.min(cat.count, 2001) : cat.count
+    }
+  }
+  const tagClauses = opts.tags.map(() => `(instr(' ' || p.themes || ' ', ?) > 0 OR instr(' ' || p.opening_tags || ' ', ?) > 0)`)
+  const tagParams = opts.tags.flatMap((t) => [` ${t} `, ` ${t} `])
+  const where = [modeWhere, 'p.rating BETWEEN ? AND ?', ...tagClauses].join(' AND ')
+  const params = opts.mode === 'due' ? [now, minR, maxR, ...tagParams] : [minR, maxR, ...tagParams]
+  const row = db.prepare(`SELECT COUNT(*) AS count FROM (SELECT ${selectCols} FROM puzzles p ${modeJoin} WHERE ${where} LIMIT 2001)`).get(...params) as { count: number }
+  return row.count
+}
+
+const PUZZLE_SELECT_COLS =
+  'p.id, p.fen, p.moves, p.rating, p.rating_deviation AS ratingDeviation, p.popularity, p.themes, p.game_url AS gameUrl, p.opening_tags AS openingTags, p.move_count AS moveCount'
+
+function pickRandomFromTop(rows: PuzzleRow[], exclude: Set<string>): PuzzleRow | null {
+  const filtered = rows.filter((row) => !exclude.has(row.id))
+  const pool = filtered.length > 0 ? filtered : rows
+  if (pool.length === 0) return null
+  const top = pool.slice(0, Math.min(pool.length, 40))
+  return top[Math.floor(Math.random() * top.length)] ?? top[0] ?? null
+}
+
 function pickPuzzle(db: DatabaseSync, mode: 'new' | 'due', userLevel: number, excludeIds: string[] = []): PuzzleRow | null {
+  // IMPORTANT: never ORDER BY ABS(rating - ?) over a BETWEEN range on this
+  // 6.2M-row table — SQLite full-scans and sorts ~1M rows (measured >4 min,
+  // which froze the main process and looked like a crash). Instead probe
+  // exact rating values outward from the user's level; each equality probe
+  // uses idx_puzzles_rating and touches only a few thousand rows.
   const now = new Date().toISOString()
   const exclude = new Set(excludeIds.filter(Boolean))
-  const windows = [200, 350, 600, 1200]
-  for (const window of windows) {
-    const minR = clamp(userLevel - window, PUZZLE_RATING_MIN, PUZZLE_RATING_MAX)
-    const maxR = clamp(userLevel + window, PUZZLE_RATING_MIN, PUZZLE_RATING_MAX)
+  const offsets = [0, 10, -10, 25, -25, 50, -50, 75, -75, 100, -100, 150, -150, 200, -200, 300, -300, 450, -450, 700, -700, 1000, -1000, 1500, -1500]
+  let fallbackPool: PuzzleRow[] = []
+
+  for (const offset of offsets) {
+    const rating = clamp(userLevel + offset, PUZZLE_RATING_MIN, PUZZLE_RATING_MAX)
     const rows = (
       mode === 'due'
         ? db
             .prepare(
-              `SELECT p.id, p.fen, p.moves, p.rating, p.rating_deviation AS ratingDeviation, p.popularity, p.themes, p.game_url AS gameUrl,
-                      c.due as due
+              `SELECT ${PUZZLE_SELECT_COLS}
                FROM puzzle_cards c
                JOIN puzzles p ON p.id = c.puzzle_id
-               WHERE c.due <= ? AND p.rating BETWEEN ? AND ?
-               ORDER BY c.due ASC, ABS(p.rating - ?) ASC, p.popularity DESC
+               WHERE c.due <= ? AND p.rating = ?
+               ORDER BY c.due ASC
                LIMIT 200`,
             )
-            .all(now, minR, maxR, userLevel)
+            .all(now, rating)
         : db
             .prepare(
-              `SELECT p.id, p.fen, p.moves, p.rating, p.rating_deviation AS ratingDeviation, p.popularity, p.themes, p.game_url AS gameUrl
+              `SELECT ${PUZZLE_SELECT_COLS}
                FROM puzzles p
                LEFT JOIN puzzle_cards c ON c.puzzle_id = p.id
-               WHERE c.puzzle_id IS NULL AND p.rating BETWEEN ? AND ?
-               ORDER BY ABS(p.rating - ?) ASC, p.popularity DESC
+               WHERE c.puzzle_id IS NULL AND p.rating = ?
+               ORDER BY p.popularity DESC
                LIMIT 200`,
             )
-            .all(minR, maxR, userLevel)
+            .all(rating)
     ) as unknown as PuzzleRow[]
     const filtered = rows.filter((row) => !exclude.has(row.id))
     const pool = filtered.length > 0 ? filtered : rows
-    if (pool.length > 0) {
-      // Random among the closest tier.
-      const top = pool.slice(0, Math.min(pool.length, 40))
-      return top[Math.floor(Math.random() * top.length)] ?? top[0]
-    }
-    if (mode === 'due') {
-      // If no due in window, allow any due.
-      const anyDue = db
-        .prepare(
-          `SELECT p.id, p.fen, p.moves, p.rating, p.rating_deviation AS ratingDeviation, p.popularity, p.themes, p.game_url AS gameUrl
-           FROM puzzle_cards c JOIN puzzles p ON p.id = c.puzzle_id
-           WHERE c.due <= ?
-           ORDER BY c.due ASC, ABS(p.rating - ?) ASC
-           LIMIT 200`,
-        )
-        .all(now, userLevel) as unknown as PuzzleRow[]
-      const filteredDue = anyDue.filter((row) => !exclude.has(row.id))
-      const poolDue = filteredDue.length > 0 ? filteredDue : anyDue
-      if (poolDue.length > 0) {
-        const top = poolDue.slice(0, Math.min(poolDue.length, 40))
-        return top[Math.floor(Math.random() * top.length)] ?? top[0]
-      }
-      // no due at all
-      return null
-    }
+    if (pool.length >= 20) return pickRandomFromTop(pool, exclude)
+    if (pool.length > 0 && fallbackPool.length === 0) fallbackPool = pool
   }
-  // Fallback: any unseen puzzle closest to level.
+
+  if (fallbackPool.length > 0) return pickRandomFromTop(fallbackPool, exclude)
+
+  if (mode === 'due') {
+    // No due puzzles at probed ratings: fall back to any due card (small table).
+    const anyDue = db
+      .prepare(
+        `SELECT ${PUZZLE_SELECT_COLS}
+         FROM puzzle_cards c JOIN puzzles p ON p.id = c.puzzle_id
+         WHERE c.due <= ?
+         ORDER BY c.due ASC
+         LIMIT 200`,
+      )
+      .all(now) as unknown as PuzzleRow[]
+    return pickRandomFromTop(anyDue, exclude)
+  }
+
+  // Fallback: most popular unseen puzzle (popularity index scan is fast and
+  // the seen set is tiny), still excluding recently served puzzles.
   const any = db
     .prepare(
-      `SELECT p.id, p.fen, p.moves, p.rating, p.rating_deviation AS ratingDeviation, p.popularity, p.themes, p.game_url AS gameUrl
+      `SELECT ${PUZZLE_SELECT_COLS}
        FROM puzzles p LEFT JOIN puzzle_cards c ON c.puzzle_id = p.id
        WHERE c.puzzle_id IS NULL
-       ORDER BY ABS(p.rating - ?) ASC, p.popularity DESC
+       ORDER BY p.popularity DESC
        LIMIT 200`,
     )
-    .all(userLevel) as unknown as PuzzleRow[]
-  const filtered = any.filter((row) => !exclude.has(row.id))
-  const pool = filtered.length > 0 ? filtered : any
-  if (pool.length === 0) return null
-  const top = pool.slice(0, Math.min(pool.length, 40))
-  return top[Math.floor(Math.random() * top.length)] ?? top[0]
+    .all() as unknown as PuzzleRow[]
+  return pickRandomFromTop(any, exclude)
 }
 
 function adjustUserLevel(current: number, puzzleRating: number, result: 'solved' | 'failed', solvedFirstTry: boolean): number {
@@ -606,6 +936,7 @@ function registerIpc(): void {
     const data = payload as { card?: ReviewCardRow; log?: ReviewLogRow; attempt?: {
       variationId: string; studyId: string; reviewedAt: string; totalSolvingTimeMs: number; avgMoveTimeMs: number;
       timedMoveCount: number; incorrectAttempts: number; expectedMoves: number; completed: boolean; failed: boolean; rating: number;
+      moveTimes?: Array<{ moveId: string; moveNumber: number; turn: string; san: string; timeMs: number; mistakes: number }>;
     } } | null
     if (!data?.card || !data?.log) return
     const { card, log, attempt } = data
@@ -672,11 +1003,12 @@ function registerIpc(): void {
       )
 
       if (attempt && attempt.variationId) {
+        const isSuccess = attempt.completed && !attempt.failed ? 1 : 0
         db.prepare(`
           INSERT INTO review_attempts (
             variation_id, study_id, reviewed_at, total_solving_time_ms, avg_move_time_ms, timed_move_count,
-            incorrect_attempts, expected_moves, completed, failed, rating
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            incorrect_attempts, expected_moves, completed, failed, rating, move_times_json
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `).run(
           attempt.variationId,
           attempt.studyId,
@@ -689,6 +1021,7 @@ function registerIpc(): void {
           attempt.completed ? 1 : 0,
           attempt.failed ? 1 : 0,
           Math.round(attempt.rating),
+          attempt.moveTimes ? JSON.stringify(attempt.moveTimes) : null,
         )
         db.prepare(`
           INSERT INTO review_variation_stats (
@@ -709,7 +1042,7 @@ function registerIpc(): void {
         `).run(
           attempt.variationId,
           attempt.studyId,
-          attempt.completed ? 1 : 0,
+          isSuccess,
           attempt.failed ? 1 : 0,
           Math.max(0, Math.round(attempt.totalSolvingTimeMs)),
           Math.max(0, Math.round(attempt.timedMoveCount)),
@@ -727,54 +1060,143 @@ function registerIpc(): void {
   })
 
   ipcMain.handle('puzzles:status', async () => {
-    const db = getReviewDb()
+    // Never await the (potentially multi-minute) import here: kick it off
+    // single-flight in the background and return immediately with cached
+    // counts. Throwing or blocking here froze/killed the app on page open.
     const csvPath = puzzlesCsvPath()
-    const csvExists = existsSync(csvPath)
-    const csvSize = csvExists ? statSync(csvPath).size : 0
-    const imported = await ensurePuzzlesReady(db).catch((error) => {
-      console.error('Puzzle import failed', error)
-      return { imported: false, total: 0 }
-    })
-    const state = getPuzzleState(db)
-    const counts = getPuzzleCounts(db, state.userLevel)
-    return {
-      ready: true,
-      csvPath,
-      csvExists,
-      csvSize,
-      imported: imported.imported,
-      puzzleCount: counts.total,
-      dueCount: counts.due,
-      freshCount: counts.fresh,
-      userLevel: state.userLevel,
-      stats: {
-        totalAttempts: state.totalAttempts,
-        totalSolved: state.totalSolved,
-        totalFailed: state.totalFailed,
-        streak: state.streak,
-      },
+    let csvExists = false
+    let csvSize = 0
+    try {
+      csvExists = existsSync(csvPath)
+      csvSize = csvExists ? statSync(csvPath).size : 0
+    } catch {
+      // ignore stat errors; reported via importError below
+    }
+    try {
+      const db = getReviewDb()
+      ensurePuzzleImportStarted(db)
+      const state = getPuzzleState(db)
+      const counts = getPuzzleCounts(db, state.userLevel)
+      const ready = isPuzzleImportReady(db)
+      const categories = ready ? getPuzzleCategories(db) : []
+      return {
+        ready,
+        playable: counts.total > 0,
+        importing: puzzleImportState.importing,
+        phase: puzzleImportState.phase,
+        importedRows: puzzleImportState.importedRows,
+        bytesRead: puzzleImportState.bytesRead,
+        totalBytes: puzzleImportState.totalBytes || csvSize,
+        importError: puzzleImportState.error,
+        error: null,
+        csvPath,
+        csvExists,
+        csvSize,
+        imported: counts.total > 0,
+        puzzleCount: counts.total,
+        dueCount: counts.due,
+        freshCount: counts.fresh,
+        userLevel: state.userLevel,
+        categories,
+        recommendations: ready ? buildPuzzleRecommendations(db, categories) : [],
+        topicStats: ready ? getPuzzleTopicStats(db).slice(0, 200) : [],
+        stats: {
+          totalAttempts: state.totalAttempts,
+          totalSolved: state.totalSolved,
+          totalFailed: state.totalFailed,
+          streak: state.streak,
+        },
+      }
+    } catch (error) {
+      console.error('Puzzle status failed', error)
+      return {
+        ready: false,
+        playable: false,
+        importing: false,
+        phase: 'error',
+        importedRows: 0,
+        bytesRead: 0,
+        totalBytes: csvSize,
+        importError: null,
+        error: error instanceof Error ? error.message : 'Puzzle database is unavailable.',
+        csvPath,
+        csvExists,
+        csvSize,
+        imported: false,
+        puzzleCount: 0,
+        dueCount: 0,
+        freshCount: 0,
+        userLevel: PUZZLE_DEFAULT_LEVEL,
+        categories: [],
+        recommendations: [],
+        topicStats: [],
+        stats: { totalAttempts: 0, totalSolved: 0, totalFailed: 0, streak: 0 },
+      }
+    }
+  })
+
+  ipcMain.handle('puzzles:count', async (_event, payload: unknown) => {
+    try {
+      const data = (payload ?? {}) as { mode?: 'new' | 'due'; tags?: string[]; ratingCenter?: number; ratingWindow?: number }
+      const db = getReviewDb()
+      const state = getPuzzleState(db)
+      const tags = sanitizeTags(Array.isArray(data.tags) ? data.tags : [])
+      const center = Number.isFinite(Number(data.ratingCenter)) ? Math.round(Number(data.ratingCenter)) : state.userLevel
+      const windowSize = Number.isFinite(Number(data.ratingWindow)) && Number(data.ratingWindow) > 0 ? Math.round(Number(data.ratingWindow)) : 250
+      if (getCachedPuzzleCount(db) === 0) return { count: 0, importing: puzzleImportState.importing }
+      const count = countMatchingPuzzles(db, {
+        mode: data.mode === 'due' ? 'due' : 'new',
+        tags,
+        ratingCenter: clamp(center, PUZZLE_RATING_MIN, PUZZLE_RATING_MAX),
+        ratingWindow: windowSize,
+      })
+      return { count, importing: false }
+    } catch (error) {
+      console.error('Puzzle count failed', error)
+      return { count: 0, importing: false, error: error instanceof Error ? error.message : 'Could not count matching puzzles.' }
     }
   })
 
   ipcMain.handle('puzzles:next', async (_event, payload: unknown) => {
-    const data = (payload ?? {}) as { mode?: 'new' | 'due'; excludeIds?: string[] }
-    const mode = data.mode === 'due' ? 'due' : 'new'
-    const excludeIds = Array.isArray(data.excludeIds) ? data.excludeIds.filter((v): v is string => typeof v === 'string').slice(-50) : []
-    const db = getReviewDb()
-    await ensurePuzzlesReady(db)
-    const state = getPuzzleState(db)
-    const puzzle = pickPuzzle(db, mode, state.userLevel, excludeIds)
-    const counts = getPuzzleCounts(db, state.userLevel)
-    if (!puzzle) {
-      return { puzzle: null, card: null, mode, userLevel: state.userLevel, dueCount: counts.due, freshCount: counts.fresh, puzzleCount: counts.total }
+    try {
+      const data = (payload ?? {}) as { mode?: 'new' | 'due'; excludeIds?: string[]; tags?: string[]; ratingCenter?: number; ratingWindow?: number }
+      const mode = data.mode === 'due' ? 'due' : 'new'
+      const excludeIds = Array.isArray(data.excludeIds) ? data.excludeIds.filter((v): v is string => typeof v === 'string').slice(-50) : []
+      const tags = sanitizeTags(Array.isArray(data.tags) ? data.tags : [])
+      const db = getReviewDb()
+      ensurePuzzleImportStarted(db)
+      const state = getPuzzleState(db)
+      const counts = getPuzzleCounts(db, state.userLevel)
+
+      // First-ever import still running and no puzzles in DB yet: report
+      // importing instead of blocking this IPC for minutes.
+      if (counts.total === 0) {
+        return { puzzle: null, card: null, mode, userLevel: state.userLevel, dueCount: counts.due, freshCount: counts.fresh, puzzleCount: counts.total, importing: puzzleImportState.importing, error: null }
+      }
+
+      const center = Number.isFinite(Number(data.ratingCenter)) ? Math.round(Number(data.ratingCenter)) : state.userLevel
+      const windowSize = Number.isFinite(Number(data.ratingWindow)) && Number(data.ratingWindow) > 0 ? Math.round(Number(data.ratingWindow)) : 250
+      const puzzle = tags.length > 0
+        ? pickPuzzleFiltered(db, { mode, tags, ratingCenter: clamp(center, PUZZLE_RATING_MIN, PUZZLE_RATING_MAX), ratingWindow: windowSize, excludeIds })
+        : pickPuzzle(db, mode, state.userLevel, excludeIds)
+      if (!puzzle) {
+        return { puzzle: null, card: null, mode, userLevel: state.userLevel, dueCount: counts.due, freshCount: counts.fresh, puzzleCount: counts.total, importing: false, error: null }
+      }
+      const card = db.prepare(
+        `SELECT puzzle_id AS puzzleId, due, state, stability, difficulty, reps, lapses, learning_steps AS learningSteps,
+                last_review AS lastReview, scheduled_days AS scheduledDays, elapsed_days AS elapsedDays
+         FROM puzzle_cards WHERE puzzle_id = ?`
+      ).get(puzzle.id) as unknown as PuzzleCardRow | undefined
+      try {
+        setMeta(db, 'puzzles_last_served_id', puzzle.id)
+      } catch {
+        // Non-critical during background import writes.
+      }
+      return { puzzle, card: card ?? null, mode, userLevel: state.userLevel, dueCount: counts.due, freshCount: counts.fresh, puzzleCount: counts.total, importing: false, error: null }
+    } catch (error) {
+      console.error('Puzzle next failed', error)
+      return { puzzle: null, card: null, mode: 'new', userLevel: PUZZLE_DEFAULT_LEVEL, dueCount: 0, freshCount: 0, puzzleCount: 0, importing: false, error: error instanceof Error ? error.message : 'Could not load a puzzle.' }
     }
-    const card = db.prepare(
-      `SELECT puzzle_id AS puzzleId, due, state, stability, difficulty, reps, lapses, learning_steps AS learningSteps,
-              last_review AS lastReview, scheduled_days AS scheduledDays, elapsed_days AS elapsedDays
-       FROM puzzle_cards WHERE puzzle_id = ?`
-    ).get(puzzle.id) as unknown as PuzzleCardRow | undefined
-    setMeta(db, 'puzzles_last_served_id', puzzle.id)
-    return { puzzle, card: card ?? null, mode, userLevel: state.userLevel, dueCount: counts.due, freshCount: counts.fresh, puzzleCount: counts.total }
   })
 
   ipcMain.handle('puzzles:saveAttempt', async (_event, payload: unknown) => {
@@ -863,6 +1285,32 @@ function registerIpc(): void {
         now,
       )
       db.exec('COMMIT')
+
+      // Topic stats for Smart Training recommendations. Best-effort, outside
+      // the FSRS transaction so a stats failure can never lose the attempt.
+      try {
+        const prow = db.prepare('SELECT themes, opening_tags AS openingTags FROM puzzles WHERE id = ?').get(attempt.puzzleId) as unknown as { themes: string; openingTags: string } | undefined
+        if (prow) {
+          const tags = [...new Set([...prow.themes.split(/\s+/), ...((prow.openingTags ?? '').split(/\s+/))].map((t) => t.trim()).filter(Boolean))].slice(0, 12)
+          const stmt = db.prepare(
+            `INSERT INTO puzzle_topic_stats (topic_key, attempts, solved, failed, total_time_ms, total_mistakes, last_practiced)
+             VALUES (?, 1, ?, ?, ?, ?, ?)
+             ON CONFLICT(topic_key) DO UPDATE SET
+               attempts = puzzle_topic_stats.attempts + 1,
+               solved = puzzle_topic_stats.solved + excluded.solved,
+               failed = puzzle_topic_stats.failed + excluded.failed,
+               total_time_ms = puzzle_topic_stats.total_time_ms + excluded.total_time_ms,
+               total_mistakes = puzzle_topic_stats.total_mistakes + excluded.total_mistakes,
+               last_practiced = excluded.last_practiced`,
+          )
+          for (const tag of tags) {
+            stmt.run(tag, attempt.result === 'solved' ? 1 : 0, attempt.result === 'failed' ? 1 : 0, Math.max(0, Math.round(attempt.elapsedMs)), Math.max(0, Math.round(attempt.mistakes)), now)
+          }
+          puzzleCountsCache = null
+        }
+      } catch (topicError) {
+        console.error('Puzzle topic stats update failed', topicError)
+      }
       return { userLevel: nextLevel }
     } catch (error) {
       db.exec('ROLLBACK')
@@ -873,10 +1321,11 @@ function registerIpc(): void {
 
 function createWindow(): void {
   const window = new BrowserWindow({
-    width: 1280,
-    height: 800,
+    width: 1360,
+    height: 860,
     show: false,
-    backgroundColor: '#000000',
+    autoHideMenuBar: true,
+    backgroundColor: '#302e2b',
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       // Security hardening: the renderer is untrusted and has no Node access.

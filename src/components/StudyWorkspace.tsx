@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Chess } from 'chess.js'
 import type { Move, Square } from 'chess.js'
-import Board, { type BoardTheme } from './Board'
+import Board, { type BoardOrientation, type BoardTheme } from './Board'
 import { loadStudies, loadVariations, saveStudies, saveVariations } from '../lib/studies'
 import type { MoveNode, RepertoireSide, Study, Variation } from '../lib/studies'
 import { assessDifficulty, computeBaseline, emptyPerformanceStats, type VariationPerformanceStats } from '../lib/review'
@@ -19,91 +19,6 @@ function buildTree(moves: MoveNode[]): Tree {
   return { children }
 }
 
-type MoveGroup = { id: string; number: string; nodes: MoveNode[] }
-
-function groupMoves(chain: MoveNode[]): MoveGroup[] {
-  const groups: MoveGroup[] = []
-  for (const node of chain) {
-    const last = groups[groups.length - 1]
-    if (
-      node.turn === 'b' &&
-      last &&
-      last.nodes.length === 1 &&
-      last.nodes[0].turn === 'w' &&
-      last.nodes[0].moveNumber === node.moveNumber
-    ) {
-      last.nodes.push(node)
-      continue
-    }
-    groups.push({
-      id: node.id,
-      number: `${node.moveNumber}.`,
-      nodes: [node],
-    })
-  }
-  return groups
-}
-
-type MoveGroupProps = {
-  group: MoveGroup
-  currentNodeId: string | null
-  onSelect: (id: string) => void
-  onDelete: (node: MoveNode) => void
-}
-
-function MoveGroupView({ group, currentNodeId, onSelect, onDelete }: MoveGroupProps) {
-  return (
-    <span className="move-group">
-      <span className="move-number">{group.number}</span>
-      {group.nodes.map((node) => (
-        <span
-          key={node.id}
-          className={`move-token-wrap${currentNodeId === node.id ? ' is-active' : ''}`}
-        >
-          <button
-            type="button"
-            role="treeitem"
-            aria-selected={currentNodeId === node.id}
-            aria-label={`${node.moveNumber}${node.turn === 'w' ? '.' : '...'} ${node.san}`}
-            className="move-token"
-            onClick={() => onSelect(node.id)}
-          >
-            {node.san}
-          </button>
-          <button
-            type="button"
-            className="move-delete"
-            title="Delete move and continuations"
-            aria-label={`Delete ${node.san} and continuations`}
-            onClick={(event) => {
-              event.stopPropagation()
-              onDelete(node)
-            }}
-          >
-            ×
-          </button>
-        </span>
-      ))}
-    </span>
-  )
-}
-
-type NotationProps = {
-  start: MoveNode | null
-  children: Map<string | null, MoveNode[]>
-  currentNodeId: string | null
-  onSelect: (id: string) => void
-  onDelete: (node: MoveNode) => void
-  collapsed: Set<string>
-  onToggle: (id: string) => void
-}
-
-type BranchEntry = { node: MoveNode; anchor: MoveNode | null }
-
-function moveLabel(node: MoveNode) {
-  return `${node.moveNumber}. ${node.san}`
-}
-
 function chainFrom(start: MoveNode, children: Map<string | null, MoveNode[]>): MoveNode[] {
   const chain = [start]
   let cursor = start
@@ -116,132 +31,299 @@ function chainFrom(start: MoveNode, children: Map<string | null, MoveNode[]>): M
   return chain
 }
 
-function collectBranches(start: MoveNode, children: Map<string | null, MoveNode[]>): BranchEntry[] {
-  const entries: BranchEntry[] = []
-  for (const node of chainFrom(start, children)) {
-    const siblings = children.get(node.id) ?? []
-    if (siblings.length <= 1) continue
-    for (const branch of siblings.slice(1)) entries.push({ node: branch, anchor: siblings[0] })
-  }
-  return entries
+type MoveTokenProps = {
+  node: MoveNode
+  currentNodeId: string | null
+  onSelect: (id: string) => void
+  onDelete: (node: MoveNode) => void
 }
 
-function NotationLine({ start, children, currentNodeId, onSelect, onDelete }: NotationProps) {
-  const chain = start ? chainFrom(start, children) : []
+function MoveToken({ node, currentNodeId, onSelect, onDelete }: MoveTokenProps) {
+  const isActive = currentNodeId === node.id
   return (
-    <div className="notation-line">
-      {groupMoves(chain).map((group) => (
-        <MoveGroupView
-          key={group.id}
-          group={group}
-          currentNodeId={currentNodeId}
-          onSelect={onSelect}
-          onDelete={onDelete}
-        />
-      ))}
-    </div>
+    <span className={`move-token-wrap${isActive ? ' is-active' : ''}`}>
+      <button
+        type="button"
+        role="treeitem"
+        aria-selected={isActive}
+        aria-label={`${node.moveNumber}${node.turn === 'w' ? '.' : '...'} ${node.san}`}
+        className="move-token"
+        onClick={() => onSelect(node.id)}
+      >
+        {node.san}
+      </button>
+      <button
+        type="button"
+        className="move-delete"
+        title="Delete move and continuations"
+        aria-label={`Delete ${node.san} and continuations`}
+        onClick={(event) => {
+          event.stopPropagation()
+          onDelete(node)
+        }}
+      >
+        ×
+      </button>
+    </span>
   )
 }
 
-function VariationTree({
-  entries,
-  children,
-  currentNodeId,
-  onSelect,
-  onDelete,
-  collapsed,
-  onToggle,
-}: Omit<NotationProps, 'start'> & { entries: BranchEntry[] }) {
-  if (entries.length === 0) return null
+function Chevron({ open }: { open: boolean }) {
   return (
-    <div className="variation-tree">
-      {entries.map(({ node, anchor }) => (
-        <VariationLine
-          key={node.id}
-          start={node}
-          anchor={anchor}
-          children={children}
-          currentNodeId={currentNodeId}
-          onSelect={onSelect}
-          onDelete={onDelete}
-          collapsed={collapsed}
-          onToggle={onToggle}
-        />
-      ))}
-    </div>
-  )
-}
-
-function VariationLine({
-  start,
-  anchor,
-  children,
-  currentNodeId,
-  onSelect,
-  onDelete,
-  collapsed,
-  onToggle,
-}: Omit<NotationProps, 'start'> & {
-  start: MoveNode
-  anchor: MoveNode | null
-}) {
-  const isCollapsed = collapsed.has(start.id)
-  const groups = groupMoves(chainFrom(start, children))
-  const nested = collectBranches(start, children)
-
-  return (
-    <div className="variation">
-      <div className="variation-head">
-        <button
-          type="button"
-          className="variation-toggle"
-          aria-expanded={!isCollapsed}
-          aria-label={`${isCollapsed ? 'Expand' : 'Collapse'} variation starting ${start.san}`}
-          onClick={() => onToggle(start.id)}
-        >
-          {isCollapsed ? '>' : 'v'}
-        </button>
-        <span className="variation-anchor">
-          {'->'} {anchor ? `instead of ${moveLabel(anchor)}` : 'alternative start'}
-        </span>
-        {isCollapsed && nested.length > 0 && (
-          <span className="variation-count">{nested.length}</span>
-        )}
-      </div>
-      {isCollapsed ? (
-        <div className="variation-preview">
-          <MoveGroupView
-            group={groups[0]}
-            currentNodeId={currentNodeId}
-            onSelect={onSelect}
-            onDelete={onDelete}
-          />
-          <span className="variation-more">…</span>
-        </div>
+    <svg width="10" height="10" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+      {open ? (
+        <path d="M2.5 4.5L6 8l3.5-3.5" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
       ) : (
-        <div className="variation-body">
-          <NotationLine
-            start={start}
-            children={children}
-            currentNodeId={currentNodeId}
-            onSelect={onSelect}
-            onDelete={onDelete}
-            collapsed={collapsed}
-            onToggle={onToggle}
-          />
-          <VariationTree
-            entries={nested}
-            children={children}
-            currentNodeId={currentNodeId}
-            onSelect={onSelect}
-            onDelete={onDelete}
-            collapsed={collapsed}
-            onToggle={onToggle}
-          />
-        </div>
+        <path d="M4.5 2.5L8 6l-3.5 3.5" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
       )}
+    </svg>
+  )
+}
+
+type BranchBlockProps = {
+  entries: MoveNode[]
+  childrenMap: Map<string | null, MoveNode[]>
+  currentNodeId: string | null
+  onSelect: (id: string) => void
+  onDelete: (node: MoveNode) => void
+  collapsed: Set<string>
+  onToggle: (id: string) => void
+}
+
+type BranchSegment =
+  | { kind: 'moves'; nodes: MoveNode[] }
+  | { kind: 'branches'; entries: MoveNode[] }
+
+function splitBranchChain(start: MoveNode, childrenMap: Map<string | null, MoveNode[]>): BranchSegment[] {
+  const chain = chainFrom(start, childrenMap)
+  const segments: BranchSegment[] = []
+  let buffer: MoveNode[] = []
+
+  for (let i = 0; i < chain.length; i++) {
+    const node = chain[i]
+    buffer.push(node)
+    if (i > 0) {
+      const parent = chain[i - 1]
+      const siblings = childrenMap.get(parent.id) ?? []
+      if (siblings.length > 1) {
+        segments.push({ kind: 'moves', nodes: buffer })
+        segments.push({ kind: 'branches', entries: siblings.slice(1) })
+        buffer = []
+      }
+    }
+  }
+  if (buffer.length > 0) {
+    segments.push({ kind: 'moves', nodes: buffer })
+  }
+  return segments
+}
+
+function BranchGroup({
+  entries,
+  childrenMap,
+  currentNodeId,
+  onSelect,
+  onDelete,
+  collapsed,
+  onToggle,
+}: BranchBlockProps) {
+  if (entries.length === 0) return null
+
+  return (
+    <div className="branch-group">
+      {entries.map((start) => {
+        const isCollapsed = collapsed.has(start.id)
+        const segments = splitBranchChain(start, childrenMap)
+        const hasSubBranches = segments.some((s) => s.kind === 'branches')
+        const totalMoves = segments.reduce((sum, s) => sum + (s.kind === 'moves' ? s.nodes.length : 0), 0)
+        const canCollapse = totalMoves > 3 || hasSubBranches
+
+        return (
+          <div key={start.id} className="branch-item">
+            <div className="branch-row">
+              {canCollapse && (
+                <button
+                  type="button"
+                  className="branch-toggle"
+                  aria-expanded={!isCollapsed}
+                  aria-label={`${isCollapsed ? 'Expand' : 'Collapse'} branch starting ${start.san}`}
+                  onClick={() => onToggle(start.id)}
+                >
+                  <Chevron open={!isCollapsed} />
+                </button>
+              )}
+
+              {isCollapsed ? (
+                <div className="branch-flow">
+                  <span className="branch-num">
+                    {start.moveNumber}
+                    {start.turn === 'w' ? '.' : '...'}
+                  </span>
+                  <MoveToken
+                    node={start}
+                    currentNodeId={currentNodeId}
+                    onSelect={onSelect}
+                    onDelete={onDelete}
+                  />
+                  <span className="branch-more">…</span>
+                </div>
+              ) : (
+                <div className="branch-segments" style={{ flex: 1, minWidth: 0 }}>
+                  {segments.map((seg, idx) => {
+                    if (seg.kind === 'branches') {
+                      return (
+                        <BranchGroup
+                          key={`sub-${start.id}-${idx}`}
+                          entries={seg.entries}
+                          childrenMap={childrenMap}
+                          currentNodeId={currentNodeId}
+                          onSelect={onSelect}
+                          onDelete={onDelete}
+                          collapsed={collapsed}
+                          onToggle={onToggle}
+                        />
+                      )
+                    }
+                    return (
+                      <div key={`moves-${start.id}-${idx}`} className="branch-flow">
+                        {seg.nodes.map((node, nodeIdx) => {
+                          const needsNum = nodeIdx === 0 || node.turn === 'w'
+                          return (
+                            <span key={node.id} style={{ display: 'inline-flex', alignItems: 'baseline', gap: 2 }}>
+                              {needsNum && (
+                                <span className="branch-num">
+                                  {node.moveNumber}
+                                  {node.turn === 'w' ? '.' : '...'}
+                                </span>
+                              )}
+                              <MoveToken
+                                node={node}
+                                currentNodeId={currentNodeId}
+                                onSelect={onSelect}
+                                onDelete={onDelete}
+                              />
+                            </span>
+                          )
+                        })}
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        )
+      })}
     </div>
   )
+}
+
+type MainLineRowItem =
+  | {
+      kind: 'pair'
+      key: string
+      moveNumber: number
+      white: MoveNode | null
+      black: MoveNode | null
+      showBlackEllipsis?: boolean
+    }
+  | {
+      kind: 'branch'
+      key: string
+      entries: MoveNode[]
+    }
+
+function buildMainLineRows(childrenMap: Map<string | null, MoveNode[]>): MainLineRowItem[] {
+  const roots = childrenMap.get(null) ?? []
+  if (roots.length === 0) return []
+
+  const items: MainLineRowItem[] = []
+  let cursor: MoveNode | undefined = roots[0]
+
+  while (cursor) {
+    if (cursor.turn === 'w') {
+      const wNode: MoveNode = cursor
+      const wAlts = (childrenMap.get(wNode.parentId) ?? []).slice(1)
+      const nextMain: MoveNode | undefined = childrenMap.get(wNode.id)?.[0]
+      const bNode = nextMain && nextMain.turn === 'b' ? nextMain : null
+      const bAlts = bNode ? (childrenMap.get(bNode.parentId) ?? []).slice(1) : []
+
+      if (wAlts.length > 0) {
+        items.push({
+          kind: 'pair',
+          key: `w-${wNode.id}`,
+          moveNumber: wNode.moveNumber,
+          white: wNode,
+          black: null,
+          showBlackEllipsis: Boolean(bNode),
+        })
+        items.push({
+          kind: 'branch',
+          key: `br-w-${wNode.id}`,
+          entries: wAlts,
+        })
+        if (bNode) {
+          items.push({
+            kind: 'pair',
+            key: `b-${bNode.id}`,
+            moveNumber: bNode.moveNumber,
+            white: null,
+            black: bNode,
+          })
+          if (bAlts.length > 0) {
+            items.push({
+              kind: 'branch',
+              key: `br-b-${bNode.id}`,
+              entries: bAlts,
+            })
+          }
+          cursor = childrenMap.get(bNode.id)?.[0]
+        } else {
+          cursor = nextMain
+        }
+      } else {
+        items.push({
+          kind: 'pair',
+          key: `p-${wNode.id}`,
+          moveNumber: wNode.moveNumber,
+          white: wNode,
+          black: bNode,
+        })
+        if (bNode) {
+          if (bAlts.length > 0) {
+            items.push({
+              kind: 'branch',
+              key: `br-b-${bNode.id}`,
+              entries: bAlts,
+            })
+          }
+          cursor = childrenMap.get(bNode.id)?.[0]
+        } else {
+          cursor = nextMain
+        }
+      }
+    } else {
+      const bNode: MoveNode = cursor
+      const bAlts = (childrenMap.get(bNode.parentId) ?? []).slice(1)
+      items.push({
+        kind: 'pair',
+        key: `b-${bNode.id}`,
+        moveNumber: bNode.moveNumber,
+        white: null,
+        black: bNode,
+      })
+      if (bAlts.length > 0) {
+        items.push({
+          kind: 'branch',
+          key: `br-b-${bNode.id}`,
+          entries: bAlts,
+        })
+      }
+      cursor = childrenMap.get(bNode.id)?.[0]
+    }
+  }
+
+  return items
 }
 
 type StudyWorkspaceProps = {
@@ -259,6 +341,11 @@ export default function StudyWorkspace({ study, theme, onStudyChange }: StudyWor
   const [editingId, setEditingId] = useState<string | null>(null)
   const [draft, setDraft] = useState('')
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set())
+  const [manualFlip, setManualFlip] = useState(false)
+  const [pendingDeleteVariation, setPendingDeleteVariation] = useState<Variation | null>(null)
+  const [pendingDeleteNode, setPendingDeleteNode] = useState<MoveNode | null>(null)
+
+  const moveListRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
     let cancelled = false
@@ -267,10 +354,17 @@ export default function StudyWorkspace({ study, theme, onStudyChange }: StudyWor
     setCurrentNodeId(null)
     setEditingId(null)
     setCollapsed(new Set())
+    setManualFlip(false)
+    setPendingDeleteVariation(null)
+    setPendingDeleteNode(null)
     void Promise.all([loadVariations(), loadReviewStats()]).then(([list, stats]) => {
       if (cancelled) return
       setAllVariations(list)
       setPerfStats(stats)
+      if (study) {
+        const first = list.find((v) => v.studyId === study.id)
+        if (first) setActiveId(first.id)
+      }
       setLoaded(true)
     })
     return () => {
@@ -287,16 +381,21 @@ export default function StudyWorkspace({ study, theme, onStudyChange }: StudyWor
   const statsByVariationId = useMemo(() => new Map(perfStats.map((s) => [s.variationId, s])), [perfStats])
 
   const side: RepertoireSide = study?.side ?? 'w'
-  const orientation = side === 'b' ? 'black' : 'white'
+  const baseOrientation: BoardOrientation = side === 'b' ? 'black' : 'white'
+  const orientation: BoardOrientation = manualFlip
+    ? baseOrientation === 'white'
+      ? 'black'
+      : 'white'
+    : baseOrientation
 
   const changeSide = async (nextSide: RepertoireSide) => {
     if (!study || nextSide === side) return
+    setManualFlip(false)
     const nextStudy: Study = { ...study, side: nextSide }
     onStudyChange?.(nextStudy)
     try {
       const studies = await loadStudies()
       const updated = studies.map((item) => (item.id === study.id ? { ...item, side: nextSide } : item))
-      // If the study wasn't found (edge case), still persist the updated list with it.
       if (!studies.some((item) => item.id === study.id)) updated.push(nextStudy)
       saveStudies(updated)
     } catch (error) {
@@ -310,16 +409,16 @@ export default function StudyWorkspace({ study, theme, onStudyChange }: StudyWor
     () => (active ? buildTree(active.moves) : { children: new Map<string | null, MoveNode[]>() }),
     [active],
   )
-  const rootChildren = tree.children.get(null) ?? []
-  const mainStart = rootChildren[0] ?? null
-  const rootVariations = rootChildren.slice(1)
-  const branchEntries: BranchEntry[] = mainStart
-    ? [
-        ...rootVariations.map((node) => ({ node, anchor: mainStart })),
-        ...collectBranches(mainStart, tree.children),
-      ]
-    : []
+  const mainRows = useMemo(() => buildMainLineRows(tree.children), [tree])
   const nextNode = tree.children.get(currentNodeId)?.[0] ?? null
+
+  useEffect(() => {
+    if (!currentNodeId || !moveListRef.current) return
+    const activeEl = moveListRef.current.querySelector('.move-token-wrap.is-active')
+    if (activeEl instanceof HTMLElement) {
+      activeEl.scrollIntoView({ block: 'nearest' })
+    }
+  }, [currentNodeId])
 
   const toggleVariation = (id: string) => {
     setCollapsed((previous) => {
@@ -346,6 +445,8 @@ export default function StudyWorkspace({ study, theme, onStudyChange }: StudyWor
       moves: [],
     }
     persist([...allVariations, variation])
+    setPendingDeleteVariation(null)
+    setPendingDeleteNode(null)
     setActiveId(variation.id)
     setCurrentNodeId(null)
     setEditingId(variation.id)
@@ -353,6 +454,7 @@ export default function StudyWorkspace({ study, theme, onStudyChange }: StudyWor
   }
 
   const startRename = (variation: Variation) => {
+    setPendingDeleteVariation(null)
     setEditingId(variation.id)
     setDraft(variation.name)
   }
@@ -369,17 +471,20 @@ export default function StudyWorkspace({ study, theme, onStudyChange }: StudyWor
     persist(allVariations.map((variation) => (variation.id === id ? { ...variation, name } : variation)))
   }
 
-  const removeVariation = (variation: Variation) => {
-    if (!window.confirm(`Delete "${variation.name}" and its moves?`)) return
-    persist(allVariations.filter((item) => item.id !== variation.id))
+  const confirmRemoveVariation = (variation: Variation) => {
+    const remaining = allVariations.filter((item) => item.id !== variation.id)
+    persist(remaining)
+    setPendingDeleteVariation(null)
     if (activeId === variation.id) {
-      setActiveId(null)
+      const nextActive = remaining.find((v) => v.studyId === study?.id) ?? null
+      setActiveId(nextActive?.id ?? null)
       setCurrentNodeId(null)
     }
     if (editingId === variation.id) setEditingId(null)
   }
 
   const selectVariation = (variation: Variation) => {
+    setPendingDeleteNode(null)
     setActiveId(variation.id)
     setCurrentNodeId(null)
     setEditingId(null)
@@ -419,9 +524,18 @@ export default function StudyWorkspace({ study, theme, onStudyChange }: StudyWor
     setCurrentNodeId(node.id)
   }
 
-  const removeNode = (node: MoveNode) => {
+  const requestRemoveNode = (node: MoveNode) => {
     if (!active) return
-    if (!window.confirm(`Delete ${node.san} and all continuations?`)) return
+    const hasChildren = active.moves.some((m) => m.parentId === node.id)
+    if (!hasChildren) {
+      confirmRemoveNode(node)
+      return
+    }
+    setPendingDeleteNode(node)
+  }
+
+  const confirmRemoveNode = (node: MoveNode) => {
+    if (!active) return
     const doomed = new Set([node.id])
     let added = true
     while (added) {
@@ -440,6 +554,7 @@ export default function StudyWorkspace({ study, theme, onStudyChange }: StudyWor
           : variation,
       ),
     )
+    setPendingDeleteNode(null)
     if (currentNodeId && doomed.has(currentNodeId)) setCurrentNodeId(node.parentId)
   }
 
@@ -482,23 +597,10 @@ export default function StudyWorkspace({ study, theme, onStudyChange }: StudyWor
       const { key } = event
       if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'Home' && key !== 'End') return
       event.preventDefault()
-      if (key === 'ArrowLeft') {
-        setCurrentNodeId((id) => (id ? active.moves.find((node) => node.id === id)?.parentId ?? null : null))
-      } else if (key === 'ArrowRight') {
-        setCurrentNodeId((id) => tree.children.get(id)?.[0]?.id ?? id)
-      } else if (key === 'Home') {
-        setCurrentNodeId(null)
-      } else {
-        setCurrentNodeId((id) => {
-          let current = id
-          let child = tree.children.get(current)?.[0]
-          while (child) {
-            current = child.id
-            child = tree.children.get(current)?.[0]
-          }
-          return current
-        })
-      }
+      if (key === 'ArrowLeft') goPrev()
+      else if (key === 'ArrowRight') goNext()
+      else if (key === 'Home') goStart()
+      else goEnd()
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
@@ -512,6 +614,21 @@ export default function StudyWorkspace({ study, theme, onStudyChange }: StudyWor
         ? null
         : undefined
 
+  const activeStats = active
+    ? statsByVariationId.get(active.id) ?? emptyPerformanceStats(active.id, active.studyId)
+    : null
+  const activeDiff = activeStats ? assessDifficulty(activeStats, baseline) : null
+  const activeAvgSec =
+    activeStats && activeStats.timedMoveCount > 0
+      ? (activeStats.totalMoveTimeMs / activeStats.timedMoveCount / 1000).toFixed(1)
+      : null
+  const activeErrPct =
+    activeStats && activeStats.timedMoveCount + activeStats.incorrectAttempts > 0
+      ? Math.round((activeStats.incorrectAttempts / (activeStats.timedMoveCount + activeStats.incorrectAttempts)) * 100)
+      : null
+
+  let rowStripe = 0
+
   return (
     <>
       <div className="board-area">
@@ -521,214 +638,319 @@ export default function StudyWorkspace({ study, theme, onStudyChange }: StudyWor
           onMove={active ? handleMove : undefined}
           theme={theme}
           orientation={orientation}
+          topLabel={orientation === 'white' ? 'Opponent (Black)' : 'Opponent (White)'}
+          topSub={study ? study.name : 'Select or create a study'}
+          bottomLabel={orientation === 'white' ? 'You (White)' : 'You (Black)'}
+          bottomSub={active ? active.name : 'Play moves to record'}
+          onFlip={() => setManualFlip((prev) => !prev)}
         />
       </div>
 
-      <aside className="variations" aria-label="Variations">
-        <div className="variations-head">
-          <span className="studies-title">Variations</span>
+      <aside className="panel variations" aria-label="Variations and Move List">
+        <div className="panel-head">
+          <div className="panel-title-wrap">
+            <span className="panel-title">{study ? study.name : 'Repertoire'}</span>
+          </div>
+
           {study && (
-            <button type="button" className="variations-add" onClick={addVariation} title="New variation">
-              +
-            </button>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <div className="side-switch" role="group" aria-label="Repertoire side">
+                <button
+                  type="button"
+                  aria-pressed={side === 'w'}
+                  onClick={() => void changeSide('w')}
+                  title="Practice as White"
+                >
+                  White
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={side === 'b'}
+                  onClick={() => void changeSide('b')}
+                  title="Practice as Black"
+                >
+                  Black
+                </button>
+              </div>
+              <button
+                type="button"
+                className="panel-icon-btn"
+                onClick={addVariation}
+                title="New variation"
+                aria-label="New variation"
+              >
+                <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+                  <path d="M7 2v10M2 7h10" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+                </svg>
+              </button>
+            </div>
           )}
         </div>
 
-        {study && (
-          <div className="repertoire-side" aria-label="Repertoire side">
-            <span className="repertoire-side-label">Repertoire side</span>
-            <div className="side-switch" role="group" aria-label="Repertoire side">
-              <button
-                type="button"
-                aria-pressed={side === 'w'}
-                onClick={() => void changeSide('w')}
-                title="Practice as White"
-              >
-                White
+        {pendingDeleteVariation && (
+          <div className="confirm-bar" role="alert">
+            <span>Delete variation “{pendingDeleteVariation.name}”?</span>
+            <div className="confirm-bar-actions">
+              <button type="button" className="confirm-btn" onClick={() => setPendingDeleteVariation(null)}>
+                Cancel
               </button>
               <button
                 type="button"
-                aria-pressed={side === 'b'}
-                onClick={() => void changeSide('b')}
-                title="Practice as Black"
+                className="confirm-btn is-danger"
+                onClick={() => confirmRemoveVariation(pendingDeleteVariation)}
               >
-                Black
+                Delete
               </button>
             </div>
           </div>
         )}
 
         {!study ? (
-          <p className="panel-empty">Select a study to create variations.</p>
+          <p className="panel-empty">Select a study from the left panel to view or create variations.</p>
         ) : !loaded ? null : variations.length === 0 ? (
-          <p className="panel-empty">No variations yet.</p>
+          <div style={{ padding: '20px 16px', display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <p className="panel-empty" style={{ margin: 0 }}>
+              No variations in this study yet. Create one to start adding moves from the board.
+            </p>
+            <button type="button" className="review-primary" onClick={addVariation}>
+              Create variation
+            </button>
+          </div>
         ) : (
-          <div className="variation-list">
-            {variations.map((variation) => (
-              <div
-                key={variation.id}
-                className={`variation-item${activeId === variation.id ? ' is-active' : ''}`}
-              >
-                <div className="variation-row" onClick={() => selectVariation(variation)}>
-                  {editingId === variation.id ? (
-                    <input
-                      className="study-input"
-                      value={draft}
-                      autoFocus
-                      onChange={(event) => setDraft(event.target.value)}
-                      onClick={(event) => event.stopPropagation()}
-                      onBlur={finishRename}
-                      onKeyDown={(event) => {
-                        if (event.key === 'Enter') finishRename()
-                        if (event.key === 'Escape') {
-                          setEditingId(null)
-                          setDraft('')
-                        }
-                      }}
-                    />
-                  ) : (
-                    <span className="variation-name" title={variation.name}>
-                      {variation.name}
-                    </span>
-                  )}
+          <>
+            <div className="variation-selector scroll-area" role="listbox" aria-label="Study variations">
+              {variations.map((variation) => {
+                const stats = statsByVariationId.get(variation.id) ?? emptyPerformanceStats(variation.id, variation.studyId)
+                const diff = assessDifficulty(stats, baseline)
+                return (
+                  <div
+                    key={variation.id}
+                    className={`variation-item${activeId === variation.id ? ' is-active' : ''}`}
+                    role="option"
+                    aria-selected={activeId === variation.id}
+                    onClick={() => selectVariation(variation)}
+                    onDoubleClick={() => startRename(variation)}
+                  >
+                    <div className="variation-item-main">
+                      {editingId === variation.id ? (
+                        <input
+                          className="inline-input"
+                          value={draft}
+                          autoFocus
+                          onChange={(event) => setDraft(event.target.value)}
+                          onClick={(event) => event.stopPropagation()}
+                          onBlur={finishRename}
+                          onKeyDown={(event) => {
+                            if (event.key === 'Enter') finishRename()
+                            if (event.key === 'Escape') {
+                              setEditingId(null)
+                              setDraft('')
+                            }
+                          }}
+                        />
+                      ) : (
+                        <span className="variation-name" title={variation.name}>
+                          {variation.name}
+                        </span>
+                      )}
 
-                  <span className="study-actions">
-                    <button
-                      type="button"
-                      title="Rename"
-                      aria-label={`Rename ${variation.name}`}
-                      onClick={(event) => {
-                        event.stopPropagation()
-                        startRename(variation)
-                      }}
-                    >
-                      ✎
-                    </button>
-                    <button
-                      type="button"
-                      title="Delete"
-                      aria-label={`Delete ${variation.name}`}
-                      onClick={(event) => {
-                        event.stopPropagation()
-                        removeVariation(variation)
-                      }}
-                    >
-                      ×
-                    </button>
+                      {stats.attempts > 0 && (
+                        <span className={`difficulty-badge is-${diff.label}`}>
+                          {diff.label}
+                        </span>
+                      )}
+                      <span className="variation-sub-meta">
+                        {variation.moves.length} move{variation.moves.length === 1 ? '' : 's'}
+                      </span>
+                    </div>
+
+                    <span className="row-actions">
+                      <button
+                        type="button"
+                        title="Rename"
+                        aria-label={`Rename ${variation.name}`}
+                        onClick={(event) => {
+                          event.stopPropagation()
+                          startRename(variation)
+                        }}
+                      >
+                        ✎
+                      </button>
+                      <button
+                        type="button"
+                        className="is-danger"
+                        title="Delete"
+                        aria-label={`Delete ${variation.name}`}
+                        onClick={(event) => {
+                          event.stopPropagation()
+                          setPendingDeleteVariation(variation)
+                        }}
+                      >
+                        ×
+                      </button>
+                    </span>
+                  </div>
+                )
+              })}
+            </div>
+
+            {active && activeStats && activeDiff && (
+              <div className="move-pane">
+                <div className="move-pane-meta">
+                  <span
+                    className={`difficulty-badge is-${activeDiff.label}`}
+                    title={activeDiff.reasons.join(' · ')}
+                  >
+                    {activeDiff.label === 'provisional' ? 'Provisional' : activeDiff.label}
                   </span>
+                  <div className="move-pane-stats">
+                    <span>{activeStats.attempts} review{activeStats.attempts === 1 ? '' : 's'}</span>
+                    {activeAvgSec && <span>{activeAvgSec}s/move</span>}
+                    {activeErrPct !== null && <span>{activeErrPct}% errors</span>}
+                  </div>
                 </div>
 
-                {activeId === variation.id && (() => {
-                  const stats = statsByVariationId.get(variation.id) ?? emptyPerformanceStats(variation.id, variation.studyId)
-                  const diff = assessDifficulty(stats, baseline)
-                  const avg = stats.timedMoveCount > 0 ? (stats.totalMoveTimeMs / stats.timedMoveCount / 1000).toFixed(1) : null
-                  const err = stats.timedMoveCount + stats.incorrectAttempts > 0
-                    ? Math.round((stats.incorrectAttempts / (stats.timedMoveCount + stats.incorrectAttempts)) * 100)
-                    : null
-                  return (
-                  <div className="move-tree" role="tree" aria-label={`Moves of ${variation.name}`}>
-                    <div className="variation-meta" aria-label="Variation performance">
-                      <span className={`difficulty-badge is-${diff.label}`}>{diff.label === 'provisional' ? 'Provisional' : diff.label}</span>
-                      <span className="variation-meta-stat">{stats.attempts} attempt{stats.attempts === 1 ? '' : 's'}</span>
-                      {avg && <span className="variation-meta-stat">{avg}s avg</span>}
-                      {err !== null && <span className="variation-meta-stat">{err}% errors</span>}
-                    </div>
-                    <div className="move-nav" role="group" aria-label="Move navigation">
-                      <button
-                        type="button"
-                        className="move-nav-btn"
-                        onClick={goStart}
-                        disabled={currentNodeId === null}
-                        title="Go to beginning (Home)"
-                      >
-                        Start
+                {pendingDeleteNode && (
+                  <div className="confirm-bar" role="alert">
+                    <span>Delete {pendingDeleteNode.san} and continuations?</span>
+                    <div className="confirm-bar-actions">
+                      <button type="button" className="confirm-btn" onClick={() => setPendingDeleteNode(null)}>
+                        Cancel
                       </button>
                       <button
                         type="button"
-                        className="move-nav-btn"
-                        onClick={goPrev}
-                        disabled={currentNodeId === null}
-                        title="Previous move (Left arrow)"
-                        aria-label="Previous move"
+                        className="confirm-btn is-danger"
+                        onClick={() => confirmRemoveNode(pendingDeleteNode)}
                       >
-                        Prev
+                        Delete
                       </button>
-                      <span className="move-nav-label">
-                        {currentNode
-                          ? `${currentNode.moveNumber}. ${currentNode.san}`
-                          : 'Start position'}
-                      </span>
-                      <button
-                        type="button"
-                        className="move-nav-btn"
-                        onClick={goNext}
-                        disabled={!nextNode}
-                        title="Next move (Right arrow)"
-                        aria-label="Next move"
-                      >
-                        Next
-                      </button>
-                      <button
-                        type="button"
-                        className="move-nav-btn"
-                        onClick={goEnd}
-                        disabled={!nextNode}
-                        title="Go to end of line (End)"
-                      >
-                        End
-                      </button>
-                    </div>
-
-                    <div className="move-notation">
-                      {tree.children.size === 0 ? (
-                        <p className="move-empty">Play a move on the board to start.</p>
-                      ) : (
-                        <>
-                          <div className="main-line">
-                            <button
-                              type="button"
-                              role="treeitem"
-                              aria-selected={currentNodeId === null}
-                              className={`notation-start-token${currentNodeId === null ? ' is-active' : ''}`}
-                              onClick={() => setCurrentNodeId(null)}
-                            >
-                              Start position
-                            </button>
-                            <NotationLine
-                              start={mainStart}
-                              children={tree.children}
-                              currentNodeId={currentNodeId}
-                              onSelect={setCurrentNodeId}
-                              onDelete={removeNode}
-                              collapsed={collapsed}
-                              onToggle={toggleVariation}
-                            />
-                          </div>
-                          {branchEntries.length > 0 && (
-                            <>
-                              <div className="variation-divider">
-                                <span>Side variations</span>
-                              </div>
-                              <VariationTree
-                                entries={branchEntries}
-                                children={tree.children}
-                                currentNodeId={currentNodeId}
-                                onSelect={setCurrentNodeId}
-                                onDelete={removeNode}
-                                collapsed={collapsed}
-                                onToggle={toggleVariation}
-                              />
-                            </>
-                          )}
-                        </>
-                      )}
                     </div>
                   </div>
-                  )
-                })()}
+                )}
+
+                <div className="move-list-scroll scroll-area" ref={moveListRef} role="tree" aria-label={`Moves of ${active.name}`}>
+                  {tree.children.size === 0 ? (
+                    <p className="move-empty">Play moves directly on the board to build the main line and side variations.</p>
+                  ) : (
+                    mainRows.map((item) => {
+                      if (item.kind === 'branch') {
+                        return (
+                          <BranchGroup
+                            key={item.key}
+                            entries={item.entries}
+                            childrenMap={tree.children}
+                            currentNodeId={currentNodeId}
+                            onSelect={setCurrentNodeId}
+                            onDelete={requestRemoveNode}
+                            collapsed={collapsed}
+                            onToggle={toggleVariation}
+                          />
+                        )
+                      }
+                      const isAlt = rowStripe++ % 2 === 1
+                      return (
+                        <div key={item.key} className={`move-table-row${isAlt ? ' is-alt' : ''}`}>
+                          <span className="move-table-num">{item.moveNumber}.</span>
+                          <div className="move-table-cell">
+                            {item.white ? (
+                              <MoveToken
+                                node={item.white}
+                                currentNodeId={currentNodeId}
+                                onSelect={setCurrentNodeId}
+                                onDelete={requestRemoveNode}
+                              />
+                            ) : (
+                              <span className="move-ellipsis">…</span>
+                            )}
+                          </div>
+                          <div className="move-table-cell">
+                            {item.black ? (
+                              <MoveToken
+                                node={item.black}
+                                currentNodeId={currentNodeId}
+                                onSelect={setCurrentNodeId}
+                                onDelete={requestRemoveNode}
+                              />
+                            ) : item.showBlackEllipsis ? (
+                              <span className="move-ellipsis" aria-hidden="true">…</span>
+                            ) : null}
+                          </div>
+                        </div>
+                      )
+                    })
+                  )}
+                </div>
+
+                <div className="transport-bar">
+                  <div className="transport-status">
+                    <button
+                      type="button"
+                      className={`transport-pos-btn${currentNodeId === null ? ' is-active' : ''}`}
+                      onClick={goStart}
+                    >
+                      Start position
+                    </button>
+                    <span>
+                      {currentNode
+                        ? `${currentNode.moveNumber}${currentNode.turn === 'w' ? '.' : '...'} ${currentNode.san}`
+                        : 'Initial'}
+                    </span>
+                  </div>
+
+                  <div className="transport-grid" role="group" aria-label="Move navigation">
+                    <button
+                      type="button"
+                      className="transport-btn"
+                      onClick={goStart}
+                      disabled={currentNodeId === null}
+                      title="Start (Home)"
+                      aria-label="Go to start"
+                    >
+                      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                        <path d="M3.5 3.5v9M12.5 3.5L6.5 8l6 4.5v-9Z" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" />
+                      </svg>
+                    </button>
+                    <button
+                      type="button"
+                      className="transport-btn"
+                      onClick={goPrev}
+                      disabled={currentNodeId === null}
+                      title="Previous move (Left arrow)"
+                      aria-label="Previous move"
+                    >
+                      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                        <path d="M10.5 3.5L5 8l5.5 4.5" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+                      </svg>
+                    </button>
+                    <button
+                      type="button"
+                      className="transport-btn"
+                      onClick={goNext}
+                      disabled={!nextNode}
+                      title="Next move (Right arrow)"
+                      aria-label="Next move"
+                    >
+                      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                        <path d="M5.5 3.5L11 8l-5.5 4.5" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+                      </svg>
+                    </button>
+                    <button
+                      type="button"
+                      className="transport-btn"
+                      onClick={goEnd}
+                      disabled={!nextNode}
+                      title="End of line (End)"
+                      aria-label="Go to end"
+                    >
+                      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                        <path d="M12.5 3.5v9M3.5 3.5L9.5 8l-6 4.5v-9Z" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" />
+                      </svg>
+                    </button>
+                  </div>
+                </div>
               </div>
-            ))}
-          </div>
+            )}
+          </>
         )}
       </aside>
     </>

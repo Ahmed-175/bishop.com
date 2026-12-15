@@ -12,10 +12,45 @@ export type Puzzle = {
   popularity: number
   themes: string
   gameUrl: string
+  openingTags: string
+  moveCount: number
+}
+
+export type PuzzleCategory = {
+  key: string
+  kind: string
+  label: string
+  count: number
+}
+
+export type PuzzleRecommendation = {
+  key: string
+  kind: string
+  label: string
+  count: number
+  reason: string
+}
+
+export type PuzzleTopicStat = {
+  topicKey: string
+  attempts: number
+  solved: number
+  failed: number
+  totalTimeMs: number
+  totalMistakes: number
+  lastPracticed: string | null
 }
 
 export type PuzzleStatus = {
   ready: boolean
+  playable: boolean
+  importing: boolean
+  phase: 'idle' | 'importing' | 'indexing' | 'ready' | 'error'
+  importedRows: number
+  bytesRead: number
+  totalBytes: number
+  importError: string | null
+  error: string | null
   csvPath: string
   csvExists: boolean
   csvSize: number
@@ -24,6 +59,9 @@ export type PuzzleStatus = {
   dueCount: number
   freshCount: number
   userLevel: number
+  categories: PuzzleCategory[]
+  recommendations: PuzzleRecommendation[]
+  topicStats: PuzzleTopicStat[]
   stats: { totalAttempts: number; totalSolved: number; totalFailed: number; streak: number }
 }
 
@@ -35,6 +73,8 @@ export type PuzzleNext = {
   dueCount: number
   freshCount: number
   puzzleCount: number
+  importing?: boolean
+  error?: string | null
 }
 
 export type PuzzleCardState = {
@@ -165,4 +205,56 @@ export function puzzleThemes(puzzle: Puzzle): string[] {
 
 export function formatPuzzleThemes(puzzle: Puzzle, limit = 4): string {
   return puzzleThemes(puzzle).slice(0, limit).join(' · ')
+}
+
+export function puzzleOpeningTags(puzzle: Puzzle): string[] {
+  return (puzzle.openingTags ?? '')
+    .split(/\s+/)
+    .map((t) => t.trim())
+    .filter(Boolean)
+}
+
+export function puzzleAllTags(puzzle: Puzzle): string[] {
+  return [...new Set([...puzzleThemes(puzzle), ...puzzleOpeningTags(puzzle)])]
+}
+
+export function humanizeTag(tag: string): string {
+  const special: Record<string, string> = {
+    oneMove: 'One-move',
+    short: 'Short',
+    long: 'Long',
+    veryLong: 'Very long',
+    mate: 'Checkmate',
+    rookEndgame: 'Rook endgame',
+    pawnEndgame: 'Pawn endgame',
+    bishopEndgame: 'Bishop endgame',
+    knightEndgame: 'Knight endgame',
+    queenEndgame: 'Queen endgame',
+    queenRookEndgame: 'Queen & Rook endgame',
+    discoveredAttack: 'Discovered attack',
+    doubleCheck: 'Double check',
+    exposedKing: 'Exposed king',
+    hangingPiece: 'Hanging piece',
+    trappedPiece: 'Trapped piece',
+    backRankMate: 'Back rank mate',
+    smotheredMate: 'Smothered mate',
+    arabianMate: 'Arabian mate',
+    anastasiasMate: "Anastasia's mate",
+    bodensMate: "Boden's mate",
+    hookMate: 'Hook mate',
+    dovetailMate: 'Dovetail mate',
+    operaMate: 'Opera mate',
+    pillsburysMate: "Pillsbury's mate",
+    killBoxMate: 'Kill box mate',
+    vukovicMate: 'Vukovic mate',
+    xRayAttack: 'X-Ray attack',
+    enPassant: 'En passant',
+    kingsideAttack: 'Kingside attack',
+    queensideAttack: 'Queenside attack',
+  }
+  if (special[tag]) return special[tag]
+  const mate = /^mateIn(\d+)$/.exec(tag)
+  if (mate) return `Mate in ${mate[1]}`
+  const spaced = tag.replace(/_/g, ' — ').replace(/([a-z])([A-Z])/g, '$1 $2').trim()
+  return spaced ? spaced.charAt(0).toUpperCase() + spaced.slice(1) : tag
 }
