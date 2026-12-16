@@ -31,7 +31,7 @@ export type WorkerProgress =
 
 const PUZZLE_RATING_MIN = 400
 const PUZZLE_RATING_MAX = 3200
-const BATCH_SIZE = 20000
+const BATCH_SIZE = 5000
 
 const PHASE_TAGS = new Set(['opening', 'middlegame', 'endgame'])
 const LENGTH_TAGS = new Set(['oneMove', 'short', 'long', 'veryLong'])
@@ -148,7 +148,7 @@ function buildFtsIndex(db: DatabaseSync): boolean {
         opening_tags,
         content='puzzles',
         content_rowid='rowid',
-        tokenize='unicode61 tokenchars "_"'
+        tokenize='unicode61'
       );
       INSERT INTO puzzles_fts(puzzles_fts) VALUES ('rebuild');
     `)
@@ -175,6 +175,24 @@ async function runImport(input: WorkerInput): Promise<void> {
     PRAGMA temp_store = FILE;
     PRAGMA cache_size = -24000;
     CREATE TABLE IF NOT EXISTS app_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS puzzles (
+      id TEXT PRIMARY KEY,
+      fen TEXT NOT NULL,
+      moves TEXT NOT NULL,
+      rating INTEGER NOT NULL,
+      rating_deviation INTEGER NOT NULL,
+      popularity INTEGER NOT NULL,
+      themes TEXT NOT NULL,
+      game_url TEXT NOT NULL,
+      opening_tags TEXT NOT NULL DEFAULT '',
+      move_count INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS puzzle_categories (
+      key TEXT PRIMARY KEY,
+      kind TEXT NOT NULL,
+      label TEXT NOT NULL,
+      count INTEGER NOT NULL
+    );
   `)
   // Defensive: worker must work even if it runs before main-process migration.
   if (!tableHasColumn(db, 'puzzles', 'opening_tags')) {
@@ -268,6 +286,7 @@ async function runImport(input: WorkerInput): Promise<void> {
       }
       if (!line) continue
       const cols = line.split(',')
+      if (cols.length < 10) continue // malformed/short row: skip, never abort the import
       // PuzzleId,FEN,Moves,Rating,RatingDeviation,Popularity,NbPlays,Themes,GameUrl,OpeningTags,DailyDate
       const id = cols[0]?.trim()
       const fen = cols[1]?.trim()

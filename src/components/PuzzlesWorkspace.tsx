@@ -740,7 +740,11 @@ export default function PuzzlesWorkspace({ theme }: Props) {
               )}
 
               {status?.importing && status.playable && (
-                <p className="review-hint">Finishing puzzle categories in the background — you can train with themes right away.</p>
+                <p className="review-hint">
+                  Finishing puzzle indexing in the background — you can train right away.
+                  {importPct !== null ? ` Progress: ${importPct}%` : ''}
+                  {status.importedRows > 0 ? ` (${status.importedRows.toLocaleString()} rows processed)` : ''}
+                </p>
               )}
 
               {summary && summaryDerived && (

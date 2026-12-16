@@ -22,6 +22,14 @@ const desktopApi = {
     loadStats: (): Promise<unknown> => ipcRenderer.invoke('review:loadStats'),
     saveReview: (payload: unknown): Promise<void> => ipcRenderer.invoke('review:saveReview', payload),
   },
+  reminders: {
+    get: (): Promise<unknown> => ipcRenderer.invoke('reminders:get'),
+    set: (payload: unknown): Promise<unknown> => ipcRenderer.invoke('reminders:set', payload),
+  },
+  engine: {
+    analyze: (fen: string): Promise<unknown> => ipcRenderer.invoke('engine:analyze', { fen }),
+    stop: (): Promise<unknown> => ipcRenderer.invoke('engine:stop'),
+  },
   puzzles: {
     status: (): Promise<unknown> => ipcRenderer.invoke('puzzles:status'),
     next: (payload?: unknown): Promise<unknown> => ipcRenderer.invoke('puzzles:next', payload),

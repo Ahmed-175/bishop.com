@@ -4,12 +4,26 @@
   "private": true,
   "description": "Desktop chess repertoire and review application.",
   "main": "dist-electron/main.js",
+  "build": {
+    "appId": "com.chessrepertoire.app",
+    "win": {
+      "icon": "build/icon.ico",
+      "target": [
+        "nsis"
+      ]
+    },
+    "nsis": {
+      "icon": "build/icon.ico",
+      "shortcutName": "Chess Repertoire"
+    }
+  },
   "scripts": {
     "dev": "node scripts/dev.mjs",
     "build": "tsc -p tsconfig.electron.json && vite build",
     "start": "npm run build && electron ."
   },
   "dependencies": {
+    "@mliebelt/pgn-parser": "^1.5.0",
     "chess.js": "^1.4.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",

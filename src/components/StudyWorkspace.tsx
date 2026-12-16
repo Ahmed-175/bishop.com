@@ -6,6 +6,36 @@ import { loadStudies, loadVariations, saveStudies, saveVariations } from '../lib
 import type { MoveNode, RepertoireSide, Study, Variation } from '../lib/studies'
 import { assessDifficulty, computeBaseline, emptyPerformanceStats, type VariationPerformanceStats } from '../lib/review'
 import { loadReviewStats } from '../lib/reviewStore'
+import { analyzePosition, formatEngineScore, stopEngineAnalysis, type AnalysisResult } from '../lib/engine'
+import EvalBar from './EvalBar'
+
+const ENGINE_PREFS_KEY = 'chess-repertoire:engine-visibility:v1'
+
+function loadEnginePrefs(): { evalBar: boolean; topMoves: boolean } {
+  try {
+    const raw = localStorage.getItem(ENGINE_PREFS_KEY)
+    if (raw) {
+      const parsed = JSON.parse(raw) as { evalBar?: unknown; topMoves?: unknown }
+      return { evalBar: parsed.evalBar !== false, topMoves: parsed.topMoves !== false }
+    }
+  } catch {
+    // ignore corrupt/unavailable storage
+  }
+  return { evalBar: true, topMoves: true }
+}
+
+function sanForUciMove(fen: string, uci: string): Move | null {
+  try {
+    const game = new Chess(fen)
+    return game.move({
+      from: uci.slice(0, 2) as Square,
+      to: uci.slice(2, 4) as Square,
+      promotion: (uci[4] as Move['promotion']) ?? undefined,
+    })
+  } catch {
+    return null
+  }
+}
 
 type Tree = { children: Map<string | null, MoveNode[]> }
 
@@ -47,6 +77,7 @@ function MoveToken({ node, currentNodeId, onSelect, onDelete }: MoveTokenProps) 
         role="treeitem"
         aria-selected={isActive}
         aria-label={`${node.moveNumber}${node.turn === 'w' ? '.' : '...'} ${node.san}`}
+        title={node.comment}
         className="move-token"
         onClick={() => onSelect(node.id)}
       >
@@ -344,8 +375,48 @@ export default function StudyWorkspace({ study, theme, onStudyChange }: StudyWor
   const [manualFlip, setManualFlip] = useState(false)
   const [pendingDeleteVariation, setPendingDeleteVariation] = useState<Variation | null>(null)
   const [pendingDeleteNode, setPendingDeleteNode] = useState<MoveNode | null>(null)
+  const [enginePrefs, setEnginePrefs] = useState(loadEnginePrefs)
+  const [analysis, setAnalysis] = useState<AnalysisResult | null>(null)
+  const [analyzing, setAnalyzing] = useState(false)
+  const [preview, setPreview] = useState<{ fen: string; san: string; uci: string; from: Square; to: Square } | null>(null)
 
   const moveListRef = useRef<HTMLDivElement>(null)
+  const analysisSeqRef = useRef(0)
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(ENGINE_PREFS_KEY, JSON.stringify(enginePrefs))
+    } catch {
+      // ignore unavailable storage
+    }
+  }, [enginePrefs])
+
+  // Stop any in-flight engine work when leaving the workspace.
+  useEffect(() => {
+    return () => {
+      void stopEngineAnalysis()
+    }
+  }, [])
+
+  // PGN import appends variations to storage from the dialog; reload live and
+  // activate the first imported variation when it belongs to this study.
+  useEffect(() => {
+    const onPgnImported = (event: Event) => {
+      const variationId = (event as CustomEvent<{ variationId?: string | null }>).detail?.variationId
+      void loadVariations().then((list) => {
+        setAllVariations(list)
+        if (variationId) {
+          const target = list.find((v) => v.id === variationId)
+          if (target && (!study || target.studyId === study.id)) {
+            setActiveId(target.id)
+            setCurrentNodeId(null)
+          }
+        }
+      })
+    }
+    window.addEventListener('chess:pgn-imported', onPgnImported)
+    return () => window.removeEventListener('chess:pgn-imported', onPgnImported)
+  }, [study?.id])
 
   useEffect(() => {
     let cancelled = false
@@ -614,6 +685,59 @@ export default function StudyWorkspace({ study, theme, onStudyChange }: StudyWor
         ? null
         : undefined
 
+  // Engine analysis always targets the saved position (never a preview), so
+  // previewing a candidate can never modify the study or its move tree.
+  const analysisFen = boardFen ?? new Chess().fen()
+  const engineEnabled = enginePrefs.evalBar || enginePrefs.topMoves
+
+  // Navigating the tree (or switching studies/variations) exits preview mode.
+  useEffect(() => {
+    setPreview(null)
+  }, [currentNodeId, activeId])
+
+  useEffect(() => {
+    if (!engineEnabled) {
+      analysisSeqRef.current += 1
+      setAnalysis(null)
+      setAnalyzing(false)
+      return
+    }
+    const seq = ++analysisSeqRef.current
+    setAnalyzing(true)
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        const result = await analyzePosition(analysisFen)
+        if (analysisSeqRef.current !== seq) return // superseded by a newer position
+        setAnalyzing(false)
+        if (result && !result.stale) setAnalysis(result)
+      })()
+    }, 250)
+    return () => {
+      window.clearTimeout(timer)
+      analysisSeqRef.current += 1
+    }
+  }, [analysisFen, engineEnabled])
+
+  const previewCandidate = (uci: string) => {
+    if (preview?.uci === uci) {
+      setPreview(null)
+      return
+    }
+    const move = sanForUciMove(analysisFen, uci)
+    if (!move) return
+    const game = new Chess(analysisFen)
+    let fenAfter = analysisFen
+    try {
+      const played = game.move({ from: move.from, to: move.to, promotion: move.promotion })
+      fenAfter = played.after
+    } catch {
+      return
+    }
+    setPreview({ fen: fenAfter, san: move.san, uci, from: move.from as Square, to: move.to as Square })
+  }
+
+  const bestScore = analysis && !analysis.stale ? analysis.candidates[0]?.score ?? null : null
+
   const activeStats = active
     ? statsByVariationId.get(active.id) ?? emptyPerformanceStats(active.id, active.studyId)
     : null
@@ -632,18 +756,21 @@ export default function StudyWorkspace({ study, theme, onStudyChange }: StudyWor
   return (
     <>
       <div className="board-area">
-        <Board
-          fen={boardFen}
-          lastMove={boardLastMove}
-          onMove={active ? handleMove : undefined}
-          theme={theme}
-          orientation={orientation}
-          topLabel={orientation === 'white' ? 'Opponent (Black)' : 'Opponent (White)'}
-          topSub={study ? study.name : 'Select or create a study'}
-          bottomLabel={orientation === 'white' ? 'You (White)' : 'You (Black)'}
-          bottomSub={active ? active.name : 'Play moves to record'}
-          onFlip={() => setManualFlip((prev) => !prev)}
-        />
+        <div className="board-with-eval">
+          {enginePrefs.evalBar && <EvalBar score={bestScore} analyzing={analyzing} orientation={orientation} />}
+          <Board
+            fen={preview ? preview.fen : boardFen}
+            lastMove={preview ? { from: preview.from, to: preview.to } : boardLastMove}
+            onMove={preview ? () => false : active ? handleMove : undefined}
+            theme={theme}
+            orientation={orientation}
+            topLabel={orientation === 'white' ? 'Opponent (Black)' : 'Opponent (White)'}
+            topSub={study ? study.name : 'Select or create a study'}
+            bottomLabel={orientation === 'white' ? 'You (White)' : 'You (Black)'}
+            bottomSub={preview ? `Engine preview: ${preview.san}` : active ? active.name : 'Play moves to record'}
+            onFlip={() => setManualFlip((prev) => !prev)}
+          />
+        </div>
       </div>
 
       <aside className="panel variations" aria-label="Variations and Move List">
@@ -686,6 +813,25 @@ export default function StudyWorkspace({ study, theme, onStudyChange }: StudyWor
             </div>
           )}
         </div>
+
+        {study && (
+          <div className="engine-toggles" role="group" aria-label="Engine visibility">
+            <button
+              type="button"
+              aria-pressed={enginePrefs.evalBar}
+              onClick={() => setEnginePrefs((prev) => ({ ...prev, evalBar: !prev.evalBar }))}
+            >
+              Eval bar
+            </button>
+            <button
+              type="button"
+              aria-pressed={enginePrefs.topMoves}
+              onClick={() => setEnginePrefs((prev) => ({ ...prev, topMoves: !prev.topMoves }))}
+            >
+              Top moves
+            </button>
+          </div>
+        )}
 
         {pendingDeleteVariation && (
           <div className="confirm-bar" role="alert">
@@ -809,6 +955,54 @@ export default function StudyWorkspace({ study, theme, onStudyChange }: StudyWor
                     {activeErrPct !== null && <span>{activeErrPct}% errors</span>}
                   </div>
                 </div>
+
+                {enginePrefs.topMoves && (
+                  <div className="engine-panel" aria-label="Engine top moves">
+                    <div className="engine-panel-head">
+                      <span className="engine-panel-title">Engine · Top moves</span>
+                      <span className="engine-panel-meta">
+                        {analyzing
+                          ? 'Analyzing…'
+                          : analysis && !analysis.stale
+                            ? `${analysis.engineName} · depth ${analysis.depth}`
+                            : ''}
+                      </span>
+                    </div>
+
+                    {analysis && !analysis.stale && analysis.error ? (
+                      <p className="engine-panel-note">Engine unavailable — {analysis.error}</p>
+                    ) : analysis && !analysis.stale && analysis.candidates.length > 0 ? (
+                      <ol className="engine-candidates">
+                        {analysis.candidates.map((candidate) => {
+                          const move = sanForUciMove(analysisFen, candidate.uci)
+                          const isPreviewed = preview?.uci === candidate.uci
+                          return (
+                            <li key={candidate.rank}>
+                              <button
+                                type="button"
+                                aria-pressed={isPreviewed}
+                                title={`Preview ${candidate.uci} on the board`}
+                                onClick={() => previewCandidate(candidate.uci)}
+                              >
+                                <span className="engine-rank">{candidate.rank}.</span>
+                                <span className="engine-san">{move?.san ?? candidate.uci}</span>
+                                <span className="engine-score">{formatEngineScore(candidate.score)}</span>
+                              </button>
+                            </li>
+                          )
+                        })}
+                      </ol>
+                    ) : (
+                      <p className="engine-panel-note">{analyzing ? 'Calculating…' : 'No candidate moves.'}</p>
+                    )}
+
+                    {preview && (
+                      <button type="button" className="review-secondary engine-back" onClick={() => setPreview(null)}>
+                        Back to position
+                      </button>
+                    )}
+                  </div>
+                )}
 
                 {pendingDeleteNode && (
                   <div className="confirm-bar" role="alert">

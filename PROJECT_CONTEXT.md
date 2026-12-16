@@ -21,6 +21,7 @@ Everything else (analysis engines, online play, accounts, cloud sync, etc.) is o
 - **Chess rules:** `chess.js`
 - **Pieces:** cburnett SVG set (GPLv2+), see `src/assets/pieces/README.md`
 - **Puzzle source:** local Lichess puzzle CSV (`assets/lichess_db_puzzle.csv`), imported into SQLite
+- **PGN parsing:** `@mliebelt/pgn-parser` (full PGN AST: headers, nested variations, comments, NAGs)
 - **Persistence:** JSON files in Electron `userData` for studies/variations; SQLite (`review.db`) for repertoire review + puzzle scheduling/data; accessed via IPC
 - **Package manager:** npm
 
@@ -42,12 +43,16 @@ src/
     StudyWorkspace.tsx  Variations panel, move navigation, branching move tree
     ReviewWorkspace.tsx  Repertoire review session against saved variation lines
     PuzzlesWorkspace.tsx Puzzle training/review session (adaptive difficulty + FSRS)
+    EvalBar.tsx Stockfish evaluation bar
+    PgnImportDialog.tsx Paste-PGN import dialog (preview, destination study, validation errors)
   lib/
     studies.ts   Study/variation models, validation, persistence adapters
     review.ts    Repertoire review selection/step logic
     reviewStore.ts Review card/log persistence bridge
     puzzles.ts   Puzzle model/parsing/solution-preparation helpers
     puzzleStore.ts Puzzle status/next/save IPC bridge
+    pgnImport.ts PGN text -> validated MoveNode trees (preview + conversion)
+    engine.ts Stockfish client lib (types/format helpers for the main-process engine)
     sound.ts     Web Audio move/capture sounds (no audio assets)
   assets/pieces/ cburnett SVG pieces (wK..bP) + attribution
   styles.css     Global monochrome theme, board themes, Studies/Variations styling
@@ -158,12 +163,27 @@ eview.db) via Electron IPC; Again/Hard/Good/Easy rating schedules next due date;
 
 ## Puzzle Workflow
 
-- Puzzles are sourced from the local Lichess CSV at `assets/lichess_db_puzzle.csv` (original file preserved; never modified). The one-time import streams the CSV in batches into SQLite (`review.db`, ~6.22M rows) inside a worker thread and builds rating/popularity indexes, a `puzzle_categories` summary (counts per discovered theme/opening tag), and an optional FTS5 index over themes/opening tags. Import progress (`puzzles_backfill_done_rows`) is persisted so an interrupted backfill resumes instead of restarting.
+- Puzzles are sourced from the local Lichess CSV at `assets/lichess_db_puzzle.csv` (original file preserved; never modified). The one-time import streams the CSV line-by-line in a worker thread (never in the renderer, never whole-file in RAM; peak RSS during tests ~85–100 MB) and inserts in 5,000-row transactions with prepared statements (malformed/short rows are skipped; `INSERT OR IGNORE` on the id PK makes resumes duplicate-free). It builds rating/popularity indexes, a `puzzle_categories` summary (counts per discovered theme/opening tag via in-stream aggregation, 1,672 categories on the full dataset), and an FTS5 index over themes/opening tags (`tokenize='unicode61'`; the previous `tokenchars` directive failed to parse and silently disabled FTS). Import progress (`puzzles_backfill_done_rows`, `puzzles_count`) is persisted so an interrupted import/backfill resumes instead of restarting; full-import re-runs were verified to add zero duplicates and an interrupted 300k-row slice recovered to exactly 300,000 rows. Dataset on disk: 6,217,718 puzzles, count = distinct ids. On the full dataset, FTS topic queries take 0.01–0.04s and exact-rating picks ~0.1s vs. multi-second instr scans and >4 min ABS-ordered scans previously.
 - Crash hardening (Dec 2026): `puzzles:status`/`puzzles:next` never await the import and never throw — they kick the single-flight background worker, return immediately with meta-cached counts, and surface `error`/`importError` strings the UI renders with a Retry button. The renderer loads status once and polls only while importing. Puzzle picking uses exact-rating equality probes (rating index) instead of `ORDER BY ABS(rating-?)` range scans, which took >4 min on the real DB and froze the main process. Counts during import use `app_meta` totals + the small due-cards table, never full-table scans per poll.
 - Stored puzzle data includes id, FEN, moves (UCI), rating, rating deviation, popularity, themes, opening tags, move count, and game URL. Scheduling/history is separate from repertoire review (`puzzle_cards`, `puzzle_attempts`, `puzzle_state`, plus `puzzle_topic_stats` per-topic attempt/solved/time/mistake aggregates).
 - Each session loads a puzzle by FEN. The first move in the Lichess solution sequence is the opponent's setup move, auto-played before solving; remaining moves alternate user solution / opponent response. Wrong moves give feedback and retries; reveal records the attempt as failed.
 - FSRS (ts-fsrs) schedules each puzzle independently of repertoire review. After completion/failure the user rates Again/Hard/Good/Easy; attempts, mistakes, elapsed time, result, user level, and per-topic stats are persisted in SQLite. Due mode respects FSRS due dates (topic filters optional).
 - Smart Training: categories are discovered from the actual dataset (`puzzle_categories`: phase/motif/mate/endgame/length/opening, human-readable labels + counts, rating buckets excluded from chips). Quick training = pick a smart-pick topic (weakest/neglected topics from `puzzle_topic_stats`, with reasons) or one chip; Custom = combine up to 6 topic chips with Easier/My level/Harder (±200 around the adaptive level, ±250 rating window widened only if empty — topic filters are never dropped). Matching counts come from FTS when available, else the category count / capped scan. Selection randomizes within the top pool, prefers popular puzzles, and excludes recently served ids. Focused sessions of 10/20/30 end with a summary (solved, accuracy, avg time, strongest/weakest topics). Difficulty stays adaptive: the user level moves gradually (max ±18) from results including first-try success — no assumed rating.
+
+## Stockfish Analysis (Repertoire)
+
+- Engine: local `assets/engines/stockfish/stockfish-windows-x86-64-universal.exe` (Stockfish 19; no download). The universal build runs as a wrapper + child engine process.
+- `electron/engine.ts` is a single-instance UCI manager in the main process: lazy spawn on first analysis, `MultiPV 5`, 1 thread, 64 MB hash, `go depth 14` (~0.8s from startpos). Scores are converted to White's perspective in the main process. Superseding a search sends `stop` and waits for its `bestmove` acknowledgement before starting the next search (no stale bestmoves leak into new results); 30s timeout returns partial results. `dispose()` tree-kills the process family on quit (wrapper-only kills orphan the child). Renderer talks only via `engine:analyze`/`engine:stop` IPC (`src/lib/engine.ts`); the web preview has no engine and degrades gracefully.
+- UI (`StudyWorkspace`): vertical eval bar beside the board (Lichess logistic win-% fill, White-anchored to White's board edge, labels like `+1.24`/`M3`, smooth 350ms transitions) and an Engine · Top moves panel (rank, SAN, evaluation). Clicking a candidate previews that move on the board — preview is renderer-only state, board moves are rejected while previewing, and the Study/move tree is never modified. Analysis always targets the saved node position and re-runs (250ms debounce, sequence-guarded) on navigation.
+- Visibility: independent **Eval bar** / **Top moves** toggles persisted in localStorage (`chess-repertoire:engine-visibility:v1`); analysis is skipped entirely when both are hidden.
+
+## Daily Reminders (background service)
+
+- The Electron main process is a tray-resident background service: closing the window hides it to the system tray (only tray **Exit** — or app quit — terminates it). A single-instance lock focuses the existing instance instead of duplicating the scheduler. Tray menu: Open Application, Pause/Resume Reminders (checkbox), Start with Windows (checkbox), Exit; double-click opens the app.
+- Windows startup: on first run (default on, persisted) the app registers itself in `HKCU\...\Run` via `app.setLoginItemSettings` with `--background`, so it launches silently in the tray at login and initializes the reminder scheduler immediately. Dev runs register the electron binary + app path; packaged runs register the app exe. The Reminders view toggles this.
+- Scheduler (main process, 60s tick + startup check + `powerMonitor` resume): at configurable morning (09:00) and evening (19:00) slots it sends ONE combined native Windows notification when the daily goal (<10 rated puzzles today, counted from `puzzle_attempts`) is incomplete and/or repertoire reviews are due (`review_cards`). Progress is checked before sending; slots whose goals are already complete are logged as skipped. Multiple pending slots merge into a single notification.
+- Missed reminders: state is persisted in SQLite (`reminder_settings`, `reminder_log` with `UNIQUE(day, kind)` dedupe). After startup/wake, today's passed-but-unsent slots fire once as a catch-up; previous days' slots are never sent (day key is always today, local time). No duplicates across restarts (log + unique constraint).
+- Reminders view (`src/components/RemindersWorkspace.tsx`, IPC `reminders:get/set` via preload): enable/pause, start-with-Windows toggle, morning/evening times, today's puzzle progress, due-review count, login-item status, and recent reminder history. Notification clicks open the app window.
 
 ## Visual Design
 
@@ -172,9 +192,15 @@ eview.db) via Electron IPC; Again/Hard/Good/Easy rating schedules next due date;
 - Consistent component system (typography, spacing, radii, focus states, buttons/inputs/selects) with larger readable notation and controls; minimal borders/shadows and no dashboard/gamification clutter.
 - Board themes keep their identity (Classic/Light blue) while harmonizing with the darker shell; arrow annotations use the warm accent.
 
-Not started (intentionally):
+- PGN import is implemented (see below); PGN export is not.
 
-- PGN import/export.
+## PGN Import
+
+- **Import PGN** (Studies panel footer) opens a dialog: paste one or more games (Lichess-compatible), preview, pick destination (existing study or new study with side), confirm. Games are appended as new variations — existing studies/variations are never overwritten. The first imported variation is activated in the workspace.
+- Parsing uses `@mliebelt/pgn-parser`; conversion (`src/lib/pgnImport.ts`) validates every move with chess.js against the starting FEN (header `FEN` honoured), preserves exact branching/nesting (main child first), and stores comments/NAGs on `MoveNode.comment`/`nags` (comments also show as move-token tooltips). Invalid games are reported per-game and skipped; valid games in the same paste still import. Preview shows headers, move/variation counts, errors, and a rendered tree per game.
+- Round-trip validated: deeply nested (3-level) variations serialize back to PGN and reparse to identical root-to-leaf paths and node counts.
+
+Not started (intentionally):
 - Moving studies between parents; moving variations between studies.
 - Promotion picker, manual board-flip toggle (independent of repertoire side), settings.
 - Review history UI / analytics.

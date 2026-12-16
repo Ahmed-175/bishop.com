@@ -1,11 +1,30 @@
-import { app, BrowserWindow, ipcMain, shell } from 'electron'
+import { app, BrowserWindow, Menu, Notification, Tray, ipcMain, powerMonitor, shell } from 'electron'
 import { DatabaseSync } from 'node:sqlite'
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { Worker } from 'node:worker_threads'
+import { defaultStockfishCandidates, stockfishAnalyzer } from './engine'
 
 const devServerUrl = process.env.VITE_DEV_SERVER_URL
 const isDev = Boolean(devServerUrl)
+
+// --- Background / tray mode -------------------------------------------------
+// Started via the Windows login item with --background: create the window
+// hidden and run only the tray + reminder scheduler.
+let startHidden = process.argv.includes('--background') || process.argv.includes('--hidden')
+let isQuitting = false
+let mainWindow: BrowserWindow | null = null
+let tray: Tray | null = null
+let reminderTimer: ReturnType<typeof setInterval> | null = null
+let reminderTicking = false
+
+const APP_USER_MODEL_ID = 'com.chessrepertoire.app'
+
+// Single instance: a second launch (e.g. login item + manual open) focuses
+// the existing tray app instead of creating a duplicate scheduler.
+if (!app.requestSingleInstanceLock()) {
+  app.quit()
+}
 
 const studiesPath = () => path.join(app.getPath('userData'), 'studies.json')
 const variationsPath = () => path.join(app.getPath('userData'), 'variations.json')
@@ -481,6 +500,24 @@ function getReviewDb(): DatabaseSync {
       move_times_json TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_review_attempts_variation ON review_attempts(variation_id, reviewed_at);
+    CREATE TABLE IF NOT EXISTS reminder_settings (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      enabled INTEGER NOT NULL DEFAULT 1,
+      startup INTEGER NOT NULL DEFAULT 1,
+      paused INTEGER NOT NULL DEFAULT 0,
+      morning_time TEXT NOT NULL DEFAULT '09:00',
+      evening_time TEXT NOT NULL DEFAULT '19:00',
+      daily_goal INTEGER NOT NULL DEFAULT 10,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS reminder_log (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      day TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      detail TEXT NOT NULL,
+      sent_at TEXT NOT NULL,
+      UNIQUE(day, kind)
+    );
   `)
   if (!tableHasColumn(db, 'review_attempts', 'move_times_json')) {
     db.exec('ALTER TABLE review_attempts ADD COLUMN move_times_json TEXT')
@@ -1317,6 +1354,391 @@ function registerIpc(): void {
       throw error
     }
   })
+
+  ipcMain.handle('reminders:get', async () => {
+    try {
+      return getReminderState(getReviewDb())
+    } catch (error) {
+      console.error('Reminder state failed', error)
+      return {
+        settings: { ...REMINDER_DEFAULTS },
+        puzzlesToday: 0,
+        dueReviews: 0,
+        openAtLogin: false,
+        log: [],
+        notificationsSupported: Notification.isSupported(),
+        error: error instanceof Error ? error.message : 'Reminder state unavailable.',
+      }
+    }
+  })
+
+  ipcMain.handle('reminders:set', async (_event, payload: unknown) => {
+    try {
+      const patch = (payload ?? {}) as Partial<ReminderSettings>
+      return setReminderSettings(patch)
+    } catch (error) {
+      console.error('Reminder settings save failed', error)
+      throw error
+    }
+  })
+
+  ipcMain.handle('engine:analyze', async (_event, payload: unknown) => {
+    const fen = (payload as { fen?: unknown } | null)?.fen
+    if (typeof fen !== 'string' || !fen.trim()) {
+      return { fen: '', engineName: 'Stockfish', depth: 0, candidates: [], error: 'Invalid position.' }
+    }
+    try {
+      return await stockfishAnalyzer.analyze(fen)
+    } catch (error) {
+      console.error('Engine analysis failed', error)
+      return {
+        fen,
+        engineName: 'Stockfish',
+        depth: 0,
+        candidates: [],
+        error: error instanceof Error ? error.message : 'Engine unavailable.',
+      }
+    }
+  })
+
+  ipcMain.handle('engine:stop', async () => {
+    stockfishAnalyzer.stop()
+    return { ok: true }
+  })
+}
+
+// --- Daily Reminders service (main process, SQLite-backed) ------------------
+
+type ReminderSettings = {
+  enabled: boolean
+  startup: boolean
+  paused: boolean
+  morningTime: string
+  eveningTime: string
+  dailyGoal: number
+}
+
+const REMINDER_DEFAULTS: ReminderSettings = {
+  enabled: true,
+  startup: true,
+  paused: false,
+  morningTime: '09:00',
+  eveningTime: '19:00',
+  dailyGoal: 10,
+}
+
+function validTime(value: unknown, fallback: string): string {
+  return typeof value === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(value) ? value : fallback
+}
+
+function getReminderSettings(db: DatabaseSync): ReminderSettings {
+  const now = new Date().toISOString()
+  db.prepare(
+    `INSERT OR IGNORE INTO reminder_settings (id, enabled, startup, paused, morning_time, evening_time, daily_goal, updated_at)
+     VALUES (1, 1, 1, 0, '09:00', '19:00', 10, ?)`,
+  ).run(now)
+  const row = db
+    .prepare(
+      `SELECT enabled, startup, paused, morning_time AS morningTime, evening_time AS eveningTime, daily_goal AS dailyGoal
+       FROM reminder_settings WHERE id = 1`,
+    )
+    .get() as unknown as { enabled: number; startup: number; paused: number; morningTime: string; eveningTime: string; dailyGoal: number } | undefined
+  if (!row) return { ...REMINDER_DEFAULTS }
+  return {
+    enabled: row.enabled === 1,
+    startup: row.startup === 1,
+    paused: row.paused === 1,
+    morningTime: validTime(row.morningTime, REMINDER_DEFAULTS.morningTime),
+    eveningTime: validTime(row.eveningTime, REMINDER_DEFAULTS.eveningTime),
+    dailyGoal: Number.isFinite(Number(row.dailyGoal)) && Number(row.dailyGoal) > 0 ? Math.round(Number(row.dailyGoal)) : REMINDER_DEFAULTS.dailyGoal,
+  }
+}
+
+function loginItemArgs(): string[] {
+  // Dev (running via the electron binary): pass the app path explicitly.
+  return process.defaultApp ? [app.getAppPath(), '--background'] : ['--background']
+}
+
+function applyLoginItem(startup: boolean): void {
+  try {
+    app.setLoginItemSettings({
+      openAtLogin: startup,
+      path: process.execPath,
+      args: loginItemArgs(),
+    })
+  } catch (error) {
+    console.error('[reminders] failed to update Windows login item', error)
+  }
+}
+
+function getLoginItemOpenAtLogin(): boolean {
+  try {
+    return app.getLoginItemSettings().openAtLogin
+  } catch {
+    return false
+  }
+}
+
+function getTodayProgress(db: DatabaseSync): { puzzlesToday: number; dueReviews: number } {
+  let puzzlesToday = 0
+  let dueReviews = 0
+  try {
+    puzzlesToday = (
+      db
+        .prepare(`SELECT COUNT(*) AS count FROM puzzle_attempts WHERE date(created_at, 'localtime') = date('now', 'localtime')`)
+        .get() as { count: number }
+    ).count
+  } catch {
+    // puzzle_attempts may not exist on very old DBs; schema ensures it does.
+  }
+  try {
+    dueReviews = (
+      db.prepare('SELECT COUNT(*) AS count FROM review_cards WHERE due <= ?').get(new Date().toISOString()) as { count: number }
+    ).count
+  } catch {
+    // ignore
+  }
+  return { puzzlesToday, dueReviews }
+}
+
+function getReminderLog(db: DatabaseSync, limit = 12): Array<{ day: string; kind: string; detail: string; sentAt: string }> {
+  try {
+    return db
+      .prepare('SELECT day, kind, detail, sent_at AS sentAt FROM reminder_log ORDER BY id DESC LIMIT ?')
+      .all(limit) as unknown as Array<{ day: string; kind: string; detail: string; sentAt: string }>
+  } catch {
+    return []
+  }
+}
+
+function getReminderState(db: DatabaseSync) {
+  const settings = getReminderSettings(db)
+  const progress = getTodayProgress(db)
+  return {
+    settings,
+    puzzlesToday: progress.puzzlesToday,
+    dueReviews: progress.dueReviews,
+    // Persisted preference is the source of truth for the UI: it is applied
+    // to the Windows login item on init and on every settings change.
+    // (getLoginItemSettings can report false in dev when the registered
+    // args differ from the current process args.)
+    openAtLogin: settings.startup || getLoginItemOpenAtLogin(),
+    log: getReminderLog(db),
+    notificationsSupported: Notification.isSupported(),
+  }
+}
+
+function setReminderSettings(patch: Partial<ReminderSettings>): ReturnType<typeof getReminderState> {
+  const db = getReviewDb()
+  const current = getReminderSettings(db)
+  const next: ReminderSettings = {
+    enabled: typeof patch.enabled === 'boolean' ? patch.enabled : current.enabled,
+    startup: typeof patch.startup === 'boolean' ? patch.startup : current.startup,
+    paused: typeof patch.paused === 'boolean' ? patch.paused : current.paused,
+    morningTime: validTime(patch.morningTime, current.morningTime),
+    eveningTime: validTime(patch.eveningTime, current.eveningTime),
+    dailyGoal:
+      patch.dailyGoal !== undefined && Number.isFinite(Number(patch.dailyGoal))
+        ? clamp(Math.round(Number(patch.dailyGoal)), 1, 100)
+        : current.dailyGoal,
+  }
+  db.prepare(
+    `UPDATE reminder_settings
+     SET enabled = ?, startup = ?, paused = ?, morning_time = ?, evening_time = ?, daily_goal = ?, updated_at = ?
+     WHERE id = 1`,
+  ).run(next.enabled ? 1 : 0, next.startup ? 1 : 0, next.paused ? 1 : 0, next.morningTime, next.eveningTime, next.dailyGoal, new Date().toISOString())
+  applyLoginItem(next.startup)
+  refreshTrayMenu()
+  if (next.enabled && !next.paused) {
+    void runReminderTick('settings')
+  }
+  return getReminderState(db)
+}
+
+function localDayKey(date: Date): string {
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
+}
+
+function slotReached(time: string, now: Date): boolean {
+  const [hours, minutes] = time.split(':').map(Number)
+  const slot = new Date(now)
+  slot.setHours(hours || 0, minutes || 0, 0, 0)
+  return now >= slot
+}
+
+function sendReminderNotification(title: string, body: string): void {
+  if (!Notification.isSupported()) {
+    console.log('[reminders] notifications not supported on this system')
+    return
+  }
+  try {
+    const notification = new Notification({ title, body, icon: appIconPath() })
+    notification.on('click', () => showMainWindow())
+    notification.show()
+  } catch (error) {
+    console.error('[reminders] failed to show notification', error)
+  }
+}
+
+async function runReminderTick(reason: string): Promise<void> {
+  if (reminderTicking) return
+  reminderTicking = true
+  try {
+    const db = getReviewDb()
+    const settings = getReminderSettings(db)
+    if (!settings.enabled || settings.paused) return
+
+    const now = new Date()
+    const day = localDayKey(now)
+    const slots = [
+      { kind: 'morning', time: settings.morningTime },
+      { kind: 'evening', time: settings.eveningTime },
+    ]
+    const sentToday = new Set(
+      (db.prepare('SELECT kind FROM reminder_log WHERE day = ?').all(day) as Array<{ kind: string }>).map((r) => r.kind),
+    )
+    // Only today's slots are ever considered: reminders missed on previous
+    // days (laptop off/asleep) are never sent retroactively.
+    const pending = slots.filter((slot) => !sentToday.has(slot.kind) && slotReached(slot.time, now))
+    if (pending.length === 0) return
+
+    const progress = getTodayProgress(db)
+    const goalDone = progress.puzzlesToday >= settings.dailyGoal
+    const needNotify = !goalDone || progress.dueReviews > 0
+    const chosen = pending[pending.length - 1]
+
+    const insert = db.prepare('INSERT OR IGNORE INTO reminder_log (day, kind, detail, sent_at) VALUES (?, ?, ?, ?)')
+    for (const slot of pending) {
+      const detail = slot.kind !== chosen.kind ? 'merged' : needNotify ? 'sent' : 'skipped-complete'
+      insert.run(day, slot.kind, detail, now.toISOString())
+    }
+
+    if (needNotify) {
+      const parts: string[] = []
+      if (progress.dueReviews > 0) {
+        parts.push(`${progress.dueReviews} repertoire review${progress.dueReviews === 1 ? '' : 's'} due`)
+      }
+      if (!goalDone) {
+        parts.push(`Rated puzzles today: ${progress.puzzlesToday}/${settings.dailyGoal}`)
+      }
+      const title = chosen.kind === 'evening' ? 'Chess Repertoire — evening reminder' : 'Chess Repertoire — daily reminder'
+      console.log(`[reminders] ${reason}: sending ${chosen.kind} reminder (${parts.join(' · ')})`)
+      sendReminderNotification(title, parts.join(' · '))
+    } else {
+      console.log(`[reminders] ${reason}: ${chosen.kind} slot reached, daily goals already complete — no notification`)
+    }
+  } catch (error) {
+    console.error('[reminders] tick failed', error)
+  } finally {
+    reminderTicking = false
+  }
+}
+
+function buildTrayMenu(): Menu {
+  const settings = getReminderSettings(getReviewDb())
+  return Menu.buildFromTemplate([
+    {
+      label: 'Open Application',
+      click: () => showMainWindow(),
+    },
+    { type: 'separator' },
+    {
+      label: settings.paused ? 'Resume Reminders' : 'Pause Reminders',
+      type: 'checkbox',
+      checked: !settings.paused,
+      click: (item) => {
+        setReminderSettings({ paused: !item.checked })
+      },
+    },
+    {
+      label: 'Start with Windows',
+      type: 'checkbox',
+      checked: settings.startup,
+      click: (item) => {
+        setReminderSettings({ startup: item.checked })
+      },
+    },
+    { type: 'separator' },
+    {
+      label: 'Exit',
+      click: () => {
+        isQuitting = true
+        app.quit()
+      },
+    },
+  ])
+}
+
+function refreshTrayMenu(): void {
+  if (!tray) return
+  try {
+    const settings = getReminderSettings(getReviewDb())
+    tray.setToolTip(settings.paused ? 'Chess Repertoire — reminders paused' : 'Chess Repertoire — daily reminders on')
+    tray.setContextMenu(buildTrayMenu())
+  } catch (error) {
+    console.error('[reminders] tray menu refresh failed', error)
+  }
+}
+
+function createTray(): void {
+  if (tray) return
+  try {
+    tray = new Tray(appIconPath())
+    tray.on('double-click', () => showMainWindow())
+    refreshTrayMenu()
+    console.log('[reminders] tray ready')
+  } catch (error) {
+    console.error('[reminders] tray creation failed', error)
+    tray = null
+  }
+}
+
+function initReminders(): void {
+  try {
+    const db = getReviewDb()
+    const settings = getReminderSettings(db)
+    // Sync the Windows login item with the persisted preference (default on).
+    applyLoginItem(settings.startup)
+    createTray()
+    if (reminderTimer) clearInterval(reminderTimer)
+    reminderTimer = setInterval(() => void runReminderTick('interval'), 60000)
+    // Catch-up check shortly after startup: if a slot was missed while the
+    // laptop was off/asleep, today's single combined reminder fires now.
+    setTimeout(() => void runReminderTick('startup'), 8000)
+    powerMonitor.on('resume', () => {
+      console.log('[reminders] system resumed — checking for missed reminders')
+      void runReminderTick('resume')
+    })
+    console.log(
+      `[reminders] scheduler ready (enabled=${settings.enabled} paused=${settings.paused} startup=${settings.startup} openAtLogin=${getLoginItemOpenAtLogin()})`,
+    )
+  } catch (error) {
+    console.error('[reminders] init failed', error)
+  }
+}
+
+function showMainWindow(): void {
+  startHidden = false
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createWindow()
+    return
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore()
+  mainWindow.show()
+  mainWindow.focus()
+}
+
+function appIconPath(): string {
+  // Primary icon from public/Minimalist Bishop Sniper Icon.png, converted to
+  // multi-size ICO/PNG in build/ (and mirrored in public/ for the renderer).
+  const candidates = [
+    path.join(app.getAppPath(), 'build', 'icon.ico'),
+    path.join(app.getAppPath(), 'public', 'icon.ico'),
+    path.join(__dirname, '..', 'build', 'icon.ico'),
+    path.join(__dirname, '..', 'public', 'icon.ico'),
+  ]
+  return candidates.find((candidate) => existsSync(candidate)) ?? candidates[0]
 }
 
 function createWindow(): void {
@@ -1326,6 +1748,8 @@ function createWindow(): void {
     show: false,
     autoHideMenuBar: true,
     backgroundColor: '#302e2b',
+    // Windows: this drives the title-bar and taskbar icon in dev/unpackaged runs.
+    icon: appIconPath(),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       // Security hardening: the renderer is untrusted and has no Node access.
@@ -1337,8 +1761,25 @@ function createWindow(): void {
     },
   })
 
+  mainWindow = window
+
   window.once('ready-to-show', () => {
-    window.show()
+    // Background (login-item) launches stay hidden in the tray; only an
+    // explicit Open (tray/notification/second instance) shows the window.
+    if (!startHidden) window.show()
+  })
+
+  // Closing the window hides to the tray — the app, scheduler, and tray keep
+  // running. Only tray Exit (or app.quit) actually terminates the process.
+  window.on('close', (event) => {
+    if (!isQuitting) {
+      event.preventDefault()
+      window.hide()
+    }
+  })
+
+  window.on('closed', () => {
+    if (mainWindow === window) mainWindow = null
   })
 
   // Open external links in the user's browser, never in the app.
@@ -1368,23 +1809,56 @@ function createWindow(): void {
 }
 
 app.whenReady().then(() => {
+  // Stable AppUserModelId so Windows groups the app under this identity and
+  // shows the window icon (title bar/taskbar) instead of the Electron default.
+  if (process.platform === 'win32') {
+    app.setAppUserModelId(APP_USER_MODEL_ID)
+  }
+  stockfishAnalyzer.setPathResolver(() => [
+    path.join(app.getAppPath(), 'assets', 'engines', 'stockfish', 'stockfish-windows-x86-64-universal.exe'),
+    ...(process.resourcesPath
+      ? [path.join(process.resourcesPath, 'engines', 'stockfish', 'stockfish-windows-x86-64-universal.exe')]
+      : []),
+    ...defaultStockfishCandidates(),
+  ])
   registerIpc()
   createWindow()
+  initReminders()
+
+  app.on('second-instance', () => {
+    showMainWindow()
+  })
 
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      createWindow()
-    }
+    showMainWindow()
   })
 })
 
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') {
+  // Tray app: stay resident until explicit Exit. Never quit just because
+  // the window was closed/hidden.
+  if (process.platform !== 'darwin' && isQuitting) {
     app.quit()
   }
 })
 
 app.on('before-quit', () => {
+  isQuitting = true
+  try {
+    stockfishAnalyzer.dispose()
+  } catch {
+    // ignore
+  }
+  if (reminderTimer) {
+    clearInterval(reminderTimer)
+    reminderTimer = null
+  }
+  try {
+    tray?.destroy()
+  } catch {
+    // ignore
+  }
+  tray = null
   try {
     reviewDb?.close()
   } catch {

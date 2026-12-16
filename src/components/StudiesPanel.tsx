@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { loadStudies, saveStudies } from '../lib/studies'
 import type { Study } from '../lib/studies'
+import PgnImportDialog from './PgnImportDialog'
 
 type TreeNode = Study & { children: TreeNode[] }
 type Row = { study: Study; depth: number; hasChildren: boolean }
@@ -54,6 +55,7 @@ export default function StudiesPanel({ onSelectStudy, syncedStudy }: StudiesPane
   const [editingId, setEditingId] = useState<string | null>(null)
   const [draft, setDraft] = useState('')
   const [pendingDelete, setPendingDelete] = useState<Study | null>(null)
+  const [showPgnImport, setShowPgnImport] = useState(false)
 
   useEffect(() => {
     let cancelled = false
@@ -175,6 +177,7 @@ export default function StudiesPanel({ onSelectStudy, syncedStudy }: StudiesPane
   }
 
   return (
+    <>
     <aside className="panel studies" aria-label="Studies">
       <div className="panel-head">
         <div className="panel-title-wrap">
@@ -318,10 +321,31 @@ export default function StudiesPanel({ onSelectStudy, syncedStudy }: StudiesPane
           ))}
       </div>
 
+      <button type="button" className="study-new" onClick={() => setShowPgnImport(true)}>
+        <span className="study-new-plus" aria-hidden="true">↓</span>
+        <span>Import PGN</span>
+      </button>
+
       <button type="button" className="study-new" onClick={() => add(null)}>
         <span className="study-new-plus" aria-hidden="true">+</span>
         <span>New study</span>
       </button>
     </aside>
+    {showPgnImport && (
+      <PgnImportDialog
+        studies={studies}
+        onClose={() => setShowPgnImport(false)}
+        onImported={(study) => {
+          setShowPgnImport(false)
+          void loadStudies().then((list) => {
+            setStudies(list)
+            setExpanded(new Set(list.map((item) => item.id)))
+            setSelectedId(study.id)
+            onSelectStudy?.(study)
+          })
+        }}
+      />
+    )}
+    </>
   )
 }

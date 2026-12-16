@@ -155,6 +155,21 @@ declare global {
         loadStats: () => Promise<unknown>
         saveReview: (payload: { card: ReviewCardState; log: ReviewLogEntry; attempt?: ReviewAttemptInput }) => Promise<void>
       }
+      reminders: {
+        get: () => Promise<unknown>
+        set: (payload: {
+          enabled?: boolean
+          startup?: boolean
+          paused?: boolean
+          morningTime?: string
+          eveningTime?: string
+          dailyGoal?: number
+        }) => Promise<unknown>
+      }
+      engine: {
+        analyze: (fen: string) => Promise<unknown>
+        stop: () => Promise<unknown>
+      }
       puzzles: {
         status: () => Promise<unknown>
         next: (payload?: { mode?: 'new' | 'due'; excludeIds?: string[]; tags?: string[]; ratingCenter?: number; ratingWindow?: number }) => Promise<unknown>

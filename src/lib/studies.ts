@@ -30,6 +30,10 @@ export type MoveNode = {
   fen: string
   moveNumber: number
   turn: 'w' | 'b'
+  /** Optional PGN comment attached to this move (imported). */
+  comment?: string
+  /** Optional PGN NAG codes attached to this move (imported), e.g. [1] for $1. */
+  nags?: number[]
 }
 
 type StoredVariations = {
@@ -51,7 +55,9 @@ function isMoveNode(value: unknown): value is MoveNode {
     (node.promotion === undefined || typeof node.promotion === 'string') &&
     typeof node.fen === 'string' &&
     typeof node.moveNumber === 'number' &&
-    (node.turn === 'w' || node.turn === 'b')
+    (node.turn === 'w' || node.turn === 'b') &&
+    (node.comment === undefined || typeof node.comment === 'string') &&
+    (node.nags === undefined || (Array.isArray(node.nags) && node.nags.every((n) => typeof n === 'number')))
   )
 }
 

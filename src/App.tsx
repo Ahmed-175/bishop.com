@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import type { BoardTheme } from './components/Board'
 import PuzzlesWorkspace from './components/PuzzlesWorkspace'
+import RemindersWorkspace from './components/RemindersWorkspace'
 import ReviewWorkspace from './components/ReviewWorkspace'
 import StudiesPanel from './components/StudiesPanel'
 import StudyWorkspace from './components/StudyWorkspace'
@@ -10,6 +11,7 @@ const NAV = [
   { id: 'Repertoire', label: 'Repertoire' },
   { id: 'Review', label: 'Review' },
   { id: 'Puzzles', label: 'Puzzles' },
+  { id: 'Reminders', label: 'Reminders' },
 ] as const
 
 type NavId = (typeof NAV)[number]['id']
@@ -32,6 +34,19 @@ function NavIcon({ id }: { id: NavId }) {
       <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
         <circle cx="8" cy="8" r="5.5" stroke="currentColor" strokeWidth="1.4" />
         <path d="M8 5v3.2l2.2 1.3" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+      </svg>
+    )
+  }
+  if (id === 'Reminders') {
+    return (
+      <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+        <path
+          d="M8 2a4.5 4.5 0 0 0-4.5 4.5c0 3-1 4-1 4h11s-1-1-1-4A4.5 4.5 0 0 0 8 2Zm-2 10a2 2 0 0 0 4 0"
+          stroke="currentColor"
+          strokeWidth="1.35"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
       </svg>
     )
   }
@@ -60,7 +75,7 @@ export default function App() {
     <div className="app">
       <header className="topbar">
         <div className="brand">
-          <span className="brand-mark" aria-hidden="true" />
+          <img className="brand-mark" src={`${import.meta.env.BASE_URL}icon.png`} alt="" aria-hidden="true" />
           <span>Chess Repertoire</span>
         </div>
 
@@ -94,11 +109,17 @@ export default function App() {
         </div>
       </header>
 
-      <main className={`workspace${view === 'Review' || view === 'Puzzles' ? ' is-review' : ''}`}>
+      <main
+        className={`workspace${view === 'Review' || view === 'Puzzles' ? ' is-review' : ''}${
+          view === 'Reminders' ? ' is-reminders' : ''
+        }`}
+      >
         {view === 'Review' ? (
           <ReviewWorkspace theme={theme} />
         ) : view === 'Puzzles' ? (
           <PuzzlesWorkspace theme={theme} />
+        ) : view === 'Reminders' ? (
+          <RemindersWorkspace />
         ) : (
           <>
             <StudiesPanel onSelectStudy={setStudy} syncedStudy={study} />
